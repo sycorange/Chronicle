@@ -1,0 +1,160 @@
+// The PS Vita entry point (vita_main.hpp).
+//
+// Everything lives in ux0:data/chronicle/:
+//   data/ or data.zip  the game data extracted with dcdata on a PC
+//   save/              saves and settings
+//   args.txt           extra command-line words, as on the Switch
+//   log.txt            stdout and stderr of the last run
+//   memlog.txt         memory use, sampled every two seconds (Phase 1's measurement)
+
+#include "vita_main.hpp"
+
+#include <psp2/kernel/clib.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/power.h>
+
+#include <malloc.h>
+#include <sys/stat.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "vita_memory.hpp"
+
+// The newlib heap VitaSDK gives the program. The default is small; the game's arenas, the data
+// archive index and the decoded assets all come from here. 300 MB leaves room below the ~365 MB a
+// homebrew app can have for the stacks, SDL and the kernel's own use.
+extern "C" {
+int          _newlib_heap_size_user = 300 * 1024 * 1024;
+unsigned int sceUserMainThreadStackSize = 1 * 1024 * 1024;
+}
+
+namespace {
+
+constexpr const char *kRoot = "ux0:data/chronicle";
+
+std::atomic<bool> g_running{true};
+std::size_t       g_peak_heap = 0;
+std::size_t       g_peak_arenas = 0;
+
+void LogMemory(std::FILE *log, unsigned seconds) {
+    struct mallinfo info = mallinfo();
+    std::size_t     heap = static_cast<std::size_t>(info.uordblks);
+    std::size_t     arenas = dc::platform::VitaArenaBytes();
+    g_peak_heap = heap > g_peak_heap ? heap : g_peak_heap;
+    g_peak_arenas = arenas > g_peak_arenas ? arenas : g_peak_arenas;
+
+    SceKernelFreeMemorySizeInfo free_info{};
+    free_info.size = sizeof(free_info);
+    sceKernelGetFreeMemorySize(&free_info);
+
+    std::fprintf(log,
+                 "t=%4us heap_used=%6.1f MB (peak %6.1f)  arenas=%6.1f MB (peak %6.1f)  "
+                 "free_user=%6.1f MB  free_cdram=%6.1f MB  cpu=%d MHz\n",
+                 seconds, heap / 1048576.0, g_peak_heap / 1048576.0, arenas / 1048576.0, g_peak_arenas / 1048576.0,
+                 free_info.size_user / 1048576.0, free_info.size_cdram / 1048576.0, scePowerGetArmClockFrequency());
+    std::fflush(log);
+}
+
+void MemoryLogger() {
+    std::string   path = std::string(kRoot) + "/memlog.txt";
+    std::FILE    *log = std::fopen(path.c_str(), "w");
+    if (log == nullptr) {
+        return;
+    }
+    std::fprintf(log, "Chronicle on PS Vita, Phase 1 (no renderer). Newlib heap: %d MB.\n",
+                 _newlib_heap_size_user / (1024 * 1024));
+    unsigned seconds = 0;
+    while (g_running.load()) {
+        LogMemory(log, seconds);
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        seconds += 2;
+    }
+    LogMemory(log, seconds);
+    std::fprintf(log, "exit: peak heap %.1f MB, peak arenas %.1f MB\n", g_peak_heap / 1048576.0,
+                 g_peak_arenas / 1048576.0);
+    std::fclose(log);
+}
+
+} // namespace
+
+namespace dc::platform {
+
+int VitaMain(int argc, const char **argv, VitaRunFunction run) {
+    // The game's logic ran on a 294 MHz PS2; give the Cortex-A9 its full 444 MHz.
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
+
+    mkdir(kRoot, 0777);
+    std::string log_path = std::string(kRoot) + "/log.txt";
+    std::freopen(log_path.c_str(), "w", stdout);
+    std::freopen(log_path.c_str(), "a", stderr);
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+
+    std::thread memory_logger(MemoryLogger);
+
+    std::string data = std::string(kRoot) + "/data";
+    std::string save = std::string(kRoot) + "/save";
+    mkdir(save.c_str(), 0777);
+
+    std::vector<std::string> words;
+    if (std::ifstream args_file(std::string(kRoot) + "/args.txt"); args_file) {
+        std::string word;
+        while (args_file >> word) {
+            words.push_back(std::move(word));
+        }
+    }
+    std::vector<const char *> args;
+    args.push_back(argc > 0 && argv != nullptr && argv[0] != nullptr ? argv[0] : "darkcloud");
+    args.push_back("--data");
+    args.push_back(data.c_str());
+    args.push_back("--save");
+    args.push_back(save.c_str());
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        if (words[i] == "--env" && i + 1 < words.size()) {
+            const std::string &setting = words[++i];
+            const std::size_t  equals = setting.find('=');
+            if (equals != std::string::npos && equals > 0) {
+                setenv(setting.substr(0, equals).c_str(), setting.c_str() + equals + 1, 1);
+            }
+            continue;
+        }
+        args.push_back(words[i].c_str());
+    }
+    args.push_back(nullptr);
+
+    std::fprintf(stderr, "vita: starting with data in %s\n", data.c_str());
+    const int result = run(static_cast<int>(args.size()) - 1, args.data());
+    std::fprintf(stderr, "vita: game returned %d\n", result);
+
+    g_running.store(false);
+    memory_logger.join();
+    sceKernelExitProcess(result);
+    return result;
+}
+
+void VitaDisplaySize(int &width, int &height) {
+    width = 960;
+    height = 544;
+}
+
+void VitaConfigureRenderer(gfx::RendererConfig &config) { config.render_scale = 544.0f / config.logical_height; }
+
+void VitaShowMissingData() {
+    std::fprintf(stderr,
+                 "vita: no game data. On a PC, extract your disc with dcdata and copy the data folder to "
+                 "%s/data on the Vita.\n",
+                 kRoot);
+}
+
+} // namespace dc::platform
