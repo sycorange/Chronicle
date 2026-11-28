@@ -1,5 +1,8 @@
 #include "data/model_gltf.hpp"
 
+#include <chrono>
+#include <cstdio>
+
 #include <fastgltf/core.hpp>
 #include <fastgltf/tools.hpp>
 #include <nlohmann/json.hpp>
@@ -180,6 +183,9 @@ std::shared_ptr<const Bundle> LoadBundle(State &state, const std::string &path) 
         state.recent.push_back(path);
         return found->second;
     }
+#ifdef __vita__
+    const auto load_start = std::chrono::steady_clock::now();
+#endif
     std::vector<std::uint8_t> gltf;
     std::vector<std::uint8_t> sidecar;
     const std::string         stem = path.substr(0, path.size() - std::string_view(".gltf").size());
@@ -222,6 +228,13 @@ std::shared_ptr<const Bundle> LoadBundle(State &state, const std::string &path) 
     }
     state.recent.push_back(path);
     state.bundles[path] = bundle;
+#ifdef __vita__
+    std::fprintf(stderr, "bundle: %s loaded in %lld ms (glTF %lu KB, game.json %lu KB)\n", path.c_str(),
+                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - load_start)
+                                            .count()),
+                 static_cast<unsigned long>(gltf.size() / 1024), static_cast<unsigned long>(sidecar.size() / 1024));
+#endif
     return bundle;
 }
 
@@ -993,6 +1006,14 @@ void SpliceOne(State &state, const std::string &alias, const Json &entry, const 
         std::fprintf(stderr, "%s: the data's bytes aren't those its glTF was converted from; kept as read\n", alias.c_str());
         return;
     }
+#ifdef __vita__
+    // The disc's own bytes are still here and are what the glTF was converted from: rebuilding them
+    // would parse the glTF and its game.json (seconds and tens of megabytes on the Vita) to write the
+    // same bytes back. Edited glTFs are not picked up on the Vita.
+    if (!emptied && entry.contains("crc32")) {
+        return;
+    }
+#endif
     const std::vector<std::uint8_t> *rebuilt = RebuildLocked(state, alias);
     if (rebuilt == nullptr || rebuilt->size() > place.size()) {
         if (emptied && state.stripped) {

@@ -21,6 +21,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -31,6 +32,17 @@
 
 namespace dc::platform {
 volatile unsigned g_vgl_free[3] = {0, 0, 0};
+}
+
+// vitaGL built with LOG_ERRORS sends its messages here (see vita.cmake DC_VITA_VITAGL).
+extern "C" void chronicle_vgl_log(const char *format, ...) {
+    static int lines = 0;
+    if (lines++ > 3000) return;
+    std::fputs("vitagl: ", stderr);
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(stderr, format, args);
+    va_end(args);
 }
 
 namespace gfx {
@@ -96,6 +108,7 @@ struct VglState {
     uint64_t prof_canonical_us = 0, prof_present_us = 0, prof_mesh_cpu_us = 0, prof_convert_us = 0;
     uint64_t prof_conversions = 0, prof_convert_texels = 0, prof_mesh_vertices = 0, prof_fbo_binds = 0;
     uint64_t prof_window_start = 0;
+    uint64_t prof_record_us = 0, prof_commands = 0, prof_record_start = 0, prof_ticks = 0;
     // A mesh draw's range, expanded once; its colours are kept while the lighting inputs stay the same.
     struct MeshRange {
         std::vector<float>   positions, uvs;
@@ -108,6 +121,8 @@ struct VglState {
         std::vector<Vertex3D> vertices;
         std::vector<uint32_t> indices;
         std::unordered_map<uint64_t, MeshRange> ranges; // by first << 32 | count
+        GLuint vbo = 0, ibo = 0; // the whole mesh on the GPU, drawn by index ranges
+        bool   vertices_dirty = false;
     };
     uint64_t prof_color_hits = 0, prof_color_misses = 0;
     std::unordered_map<MeshHandle, MeshData>          meshes;
@@ -225,6 +240,14 @@ void PresentImage(VglTexture *image) {
         return;
     }
     const uint64_t present_start = sceKernelGetProcessTimeWide();
+    {
+        // A long gap between presents is a hitch (loading); say how long, to match against the log.
+        static uint64_t last_present = 0;
+        if (last_present != 0 && present_start - last_present > 500000) {
+            std::fprintf(stderr, "gfx: %.1f s since the last frame\n", (present_start - last_present) / 1e6);
+        }
+        last_present = present_start;
+    }
     DrawImageToScreen(image);
     vglSwapBuffers(GL_FALSE);
     DeleteDoomedTargets();
@@ -239,13 +262,16 @@ void PresentImage(VglTexture *image) {
     if (S().frames % 300 == 0 && S().frames > 0) {
         const double secs = (now - S().prof_window_start) / 1e6;
         std::fprintf(stderr, "prof: 300 presents in %.1f s (%.1f fps); per present: canonical %.1f ms, present+swap %.1f ms, "
-                     "mesh cpu %.1f ms (colour cache %.0f hits / %.0f misses), palette conversions %.1f (%.0f KB, %.1f ms), mesh vertices %.0f, fbo binds %.1f\n",
+                     "game tick (logic + recording) %.1f ms over %.0f ticks, %.0f commands a tick, mesh cpu %.1f ms (colour cache %.0f hits / %.0f misses), palette conversions %.1f (%.0f KB, %.1f ms), mesh vertices %.0f, fbo binds %.1f\n",
                      secs, 300 / secs, S().prof_canonical_us / 300e3, S().prof_present_us / 300e3,
+                     S().prof_ticks ? S().prof_record_us / 1000.0 / S().prof_ticks : 0.0, static_cast<double>(S().prof_ticks),
+                     S().prof_ticks ? static_cast<double>(S().prof_commands) / S().prof_ticks : 0.0,
                      S().prof_mesh_cpu_us / 300e3, S().prof_color_hits / 300.0, S().prof_color_misses / 300.0, S().prof_conversions / 300.0, S().prof_convert_texels * 4 / 300.0 / 1024,
                      S().prof_convert_us / 300e3, S().prof_mesh_vertices / 300.0, S().prof_fbo_binds / 300.0);
         S().prof_canonical_us = S().prof_present_us = S().prof_mesh_cpu_us = S().prof_convert_us = 0;
         S().prof_conversions = S().prof_convert_texels = S().prof_mesh_vertices = S().prof_fbo_binds = 0;
         S().prof_color_hits = S().prof_color_misses = 0;
+        S().prof_record_us = S().prof_commands = S().prof_ticks = 0;
         S().prof_window_start = now;
     }
     if (++S().frames % 300 == 1) {
@@ -935,6 +961,7 @@ bool UpdateMeshVertices(MeshHandle mesh, uint32_t first, std::span<const Vertex3
         if (range.vbo) glDeleteBuffers(1, &range.vbo);
     }
     found->second.ranges.clear();
+    found->second.vertices_dirty = true;
     auto &stored = found->second.vertices;
     for (size_t i = 0; i < vertices.size() && first + i < stored.size(); i++) {
         stored[first + i] = vertices[i];
@@ -947,6 +974,8 @@ void DestroyMesh(MeshHandle mesh) {
     for (auto &[key, range] : found->second.ranges) {
         if (range.vbo) glDeleteBuffers(1, &range.vbo);
     }
+    if (found->second.vbo) glDeleteBuffers(1, &found->second.vbo);
+    if (found->second.ibo) glDeleteBuffers(1, &found->second.ibo);
     S().meshes.erase(found);
 }
 
@@ -984,6 +1013,12 @@ bool InvertAffineTransform(const float m[16], float inverse[16]) {
 
 void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const TextureBinding &binding,
                 const DrawState &state) {
+    // Stencil isn't done yet. The stencil draws are the shadow volumes and the shadow quad, which
+    // darkens only where the stencil counted a shadow; drawn without the test it darkens the whole frame.
+    if (state.stencil_test) {
+        S().skipped_other++;
+        return;
+    }
     if (!S().ready || vertices.empty()) {
         S().skipped_other++;
         return;
@@ -1099,13 +1134,14 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
 #if SKINNED
           float4 skin_weight, float4 skin_bone, uniform float4 bones[96],
 #endif
-          uniform float4 params2, uniform float4 w0, uniform float4 w1,
+          uniform float4 params2, uniform float4 w0, uniform float4 w1, uniform float4 fogp,
           uniform float4 m0, uniform float4 m1, uniform float4 m2, uniform float4 m3,
           uniform float4 n0, uniform float4 n1, uniform float4 n2,
           uniform float4 l0, uniform float4 l1, uniform float4 l2, uniform float4 l3,
           uniform float4 c0, uniform float4 c1, uniform float4 c2, uniform float4 c3,
           uniform float4 base, uniform float4 unlit, uniform float4 params,
-          float4 out gl_Position : POSITION, float4 out vcolor : COLOR, float2 out vtex : TEXCOORD0)
+          float4 out gl_Position : POSITION, float4 out vcolor : COLOR, float2 out vtex : TEXCOORD0,
+          float out vfog : TEXCOORD1)
 {
 #if SKINNED
     float3 P = float3(0.0, 0.0, 0.0);
@@ -1144,6 +1180,14 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
         c = min(c * color * 1.9921875, params.w);
     }
     vcolor = clamp(c * params.z, 0.0, 1.0);
+    // GS fog, as mesh.vert: F = clamp(fog0 + fog1 / w, fog2, fog3), 255 none; params2.z switches it on.
+    vfog = 1.0;
+    if (params2.z > 0.5) {
+        float w = gl_Position.w;
+        float f = fogp.y == 0.0 ? min(max(fogp.x, fogp.z), fogp.w)
+                                : (w <= 0.0 ? 0.0 : min(max(fogp.x + fogp.y / w, fogp.z), fogp.w));
+        vfog = f / 255.0;
+    }
     float4 p1 = float4(position, 1.0);
     if (params2.y > 1.5) {
         vtex = gl_Position.xy / gl_Position.w * 0.5 + 0.5 + texcoord; // kMeshScreenUv
@@ -1156,7 +1200,8 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
 )";
 
 const char *kMeshFragmentCg = R"(
-float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, uniform sampler2D tex, uniform float4 fparams) : COLOR
+float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, float vfog : TEXCOORD1, uniform sampler2D tex,
+            uniform float4 fparams, uniform float4 fogcol) : COLOR
 {
     float4 c;
     if (fparams.x > 0.5) {
@@ -1180,13 +1225,14 @@ float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, uniform sampler2D te
         else keep = abs(a - r) >= 0.004;
         if (!keep) discard;
     }
+    c.rgb = lerp(fogcol.rgb, c.rgb, vfog);
     return c;
 }
 )";
 
 struct MeshProgram {
     GLuint program = 0;
-    GLint  m[4], n[3], l[4], c[4], base, unlit, params, params2, fparams, tex, bones, w0, w1;
+    GLint  m[4], n[3], l[4], c[4], base, unlit, params, params2, fparams, tex, bones, w0, w1, fogp, fogcol;
     bool   tried = false;
 };
 MeshProgram g_mesh_programs[2]; // plain, skinned
@@ -1240,6 +1286,8 @@ bool MeshProgramReady(bool skinned = false) {
     p.params2 = glGetUniformLocation(p.program, "params2");
     p.w0 = glGetUniformLocation(p.program, "w0");
     p.w1 = glGetUniformLocation(p.program, "w1");
+    p.fogp = glGetUniformLocation(p.program, "fogp");
+    p.fogcol = glGetUniformLocation(p.program, "fogcol");
     p.bones = skinned ? glGetUniformLocation(p.program, "bones") : -1;
     p.tex = glGetUniformLocation(p.program, "tex");
     std::fprintf(stderr, "gfx: mesh shader%s ready (program %u, m0 %d base %d fparams %d)\n", skinned ? " (skinned)" : "", p.program, p.m[0], p.base,
@@ -1249,7 +1297,8 @@ bool MeshProgramReady(bool skinned = false) {
 
 // Draws a mesh with the shader; vertices is the expanded (unindexed) list, or a VBO when vbo != 0.
 void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float projection[16], const MeshConstants &mc,
-                 const Prog0Constants *p0, uint32_t face, bool textured, const DrawState &state, bool skinned = false) {
+                 const Prog0Constants *p0, uint32_t face, bool textured, const DrawState &state, bool skinned = false,
+                 GLuint ibo = 0, uint32_t first_index = 0) {
     MeshProgram &p = g_mesh_programs[skinned ? 1 : 0];
     glUseProgram(p.program);
     float params2[4] = {p0 == nullptr ? 1.0f : 0.0f, 0, 0, 0}; // normalise normals (mesh.vert), not prog0's
@@ -1259,6 +1308,12 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
         glUniform4fv(p.w1, 1, mc.world_uv[1]);
     } else if (p0 == nullptr && (mc.flags & kMeshScreenUv) != 0) {
         params2[1] = 2.0f;
+    }
+    if (p0 == nullptr && state.fog && (mc.flags & kMeshFog) != 0) {
+        params2[2] = 1.0f;
+        glUniform4fv(p.fogp, 1, mc.fog);
+        float color[4] = {state.fog_color[0] / 255.0f, state.fog_color[1] / 255.0f, state.fog_color[2] / 255.0f, 1};
+        glUniform4fv(p.fogcol, 1, color);
     }
     glUniform4fv(p.params2, 1, params2);
     if (skinned) {
@@ -1353,7 +1408,14 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
         glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, base_pointer + sizeof(Vertex3D) + offsetof(Prog0Skin, weight));
         glVertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, base_pointer + sizeof(Vertex3D) + offsetof(Prog0Skin, bone));
     }
-    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(count));
+    if (ibo != 0) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT,
+                       reinterpret_cast<const void *>(static_cast<uintptr_t>(first_index) * 4));
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    } else {
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(count));
+    }
     if (skinned) {
         glDisableVertexAttribArray(4);
         glDisableVertexAttribArray(5);
@@ -1392,10 +1454,20 @@ uint64_t ColorKey(const MeshConstants &mc, const Prog0Constants *p0, uint32_t fa
     return h | 1;
 }
 
+// A mesh handle's GPU buffers for the draw being run (ExecMeshHandle), or none.
+struct ElementSource {
+    GLuint vbo, ibo;
+};
+const ElementSource *g_elements = nullptr;
+
 void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *indices, uint32_t first, uint32_t count,
               const MeshConstants &mc, const Prog0Constants *p0, const TextureBinding &binding, const DrawState &state,
               VglState::MeshRange *range = nullptr) {
     if (!S().ready || count == 0 || !BindCurrentTarget()) {
+        return;
+    }
+    if (state.stencil_test) { // shadow volumes: see ExecDraw2D
+        S().skipped_other++;
         return;
     }
     const bool skinned = p0 != nullptr && (p0->flags & kProg0Skinned) != 0;
@@ -1413,6 +1485,12 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
     float projection[16];
     std::memcpy(projection, mc.mvp, sizeof projection);
     for (int c = 0; c < 4; c++) projection[c * 4 + 2] = mc.mvp[c * 4 + 3] - 2.0f * mc.mvp[c * 4 + 2];
+    if (g_elements != nullptr && (skinned || MeshProgramReady())) {
+        DrawMeshGpu(nullptr, count, g_elements->vbo, projection, mc, p0, state.prog0_face, textured, state, skinned,
+                    g_elements->ibo, first);
+        if (p0 != nullptr) S().prog0_draws++; else S().mesh_draws++;
+        return;
+    }
     if (skinned || MeshProgramReady()) {
         const uint64_t gpu_start = sceKernelGetProcessTimeWide();
         GLuint vbo = 0;
@@ -1527,6 +1605,33 @@ void ExecMeshHandle(MeshHandle mesh, uint32_t first, uint32_t count, const MeshC
     auto &data = found->second;
     if (first + count > data.indices.size()) {
         count = data.indices.size() > first ? static_cast<uint32_t>(data.indices.size() - first) : 0;
+    }
+    const bool skinned = p0 != nullptr && (p0->flags & kProg0Skinned) != 0;
+    if (count > 0 && MeshProgramReady(skinned)) {
+        // The whole mesh goes to the GPU once (again when its vertices change); draws are index ranges.
+        const GLsizei vertex_bytes = static_cast<GLsizei>(data.vertices.size() * sizeof(Vertex3D));
+        if (data.vbo == 0) {
+            glGenBuffers(1, &data.vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, data.vbo);
+            glBufferData(GL_ARRAY_BUFFER, vertex_bytes, data.vertices.data(), GL_DYNAMIC_DRAW);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glGenBuffers(1, &data.ibo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, data.ibo);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizei>(data.indices.size() * 4), data.indices.data(),
+                         GL_STATIC_DRAW);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+            data.vertices_dirty = false;
+        } else if (data.vertices_dirty) {
+            glBindBuffer(GL_ARRAY_BUFFER, data.vbo);
+            glBufferSubData(GL_ARRAY_BUFFER, 0, vertex_bytes, data.vertices.data());
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            data.vertices_dirty = false;
+        }
+        const ElementSource source{data.vbo, data.ibo};
+        g_elements = &source;
+        ExecMesh(data.vertices.data(), data.vertices.size(), data.indices.data(), first, count, mc, p0, binding, state);
+        g_elements = nullptr;
+        return;
     }
     auto &range = found->second.ranges[static_cast<uint64_t>(first) << 32 | count];
     ExecMesh(data.vertices.data(), data.vertices.size(), data.indices.data(), first, count, mc, p0, binding, state,
@@ -1870,8 +1975,9 @@ bool      CurrentNoInterpolation() { return S().no_interpolation; }
 void      SetInterp2D(Interp2D interpolation) { S().interp_2d = interpolation; }
 Interp2D  CurrentInterp2D() { return S().interp_2d; }
 
-void BeginRecording(RecordingKind) {
+void BeginRecording(RecordingKind kind) {
     TraceFirst("BeginRecording", g_trace_begin_recording);
+    if (kind == RecordingKind::Game) S().prof_record_start = sceKernelGetProcessTimeWide();
     S().recording = true;
     S().target = kMainTarget;
     g_recording = std::make_shared<Commands>();
@@ -1880,6 +1986,12 @@ void BeginRecording(RecordingKind) {
 DisplayListRef EndRecording() {
     TraceFirst("EndRecording", g_trace_end_recording);
     S().recording = false;
+    if (S().prof_record_start != 0) {
+        S().prof_record_us += sceKernelGetProcessTimeWide() - S().prof_record_start;
+        S().prof_commands += g_recording ? g_recording->size() : 0;
+        S().prof_ticks++;
+        S().prof_record_start = 0;
+    }
     auto *list = new DisplayList();
     g_lists[list] = std::move(g_recording);
     g_recording.reset();
