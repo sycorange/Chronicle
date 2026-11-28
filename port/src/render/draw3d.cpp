@@ -110,6 +110,13 @@ Draw3DExtent Draw3DVisibleExtent() {
     float                           height = info ? static_cast<float>(info->height) : kScreenHeight;
     float                           wider = std::max({0.0f, -visible.x, visible.x + visible.w - width});
     float                           taller = std::max({0.0f, -visible.y, visible.y + visible.h - height});
+#ifdef __vita__
+    // The Vita shows exactly the 4:3 frame, where retail's culling of map parts is tight enough that
+    // pieces at the edges (a doorway, the room behind it) drop out while still in view; the PC's
+    // window is always a little wider than the frame. Give the culling that margin here too.
+    wider += 160.0f;
+    taller += 120.0f;
+#endif
     return {.half_width = kScreenWidth * 0.5f + wider,
             .half_height = SCREEN_HALF_HEIGHT_F + taller / MGPortTargetRowScale(target)};
 }

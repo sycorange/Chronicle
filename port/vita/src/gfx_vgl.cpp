@@ -14,6 +14,8 @@
 #include "gfx/gfx.hpp"
 
 #include <vitaGL.h>
+// In the vitaGL built from source (vita.cmake DC_VITA_VITAGL), not yet in the SDK header.
+extern "C" void vglSetFramebufferStoreLoadMode(GLuint id, GLboolean store, GLboolean load);
 #include <psp2/kernel/processmgr.h>
 #include <psp2/ctrl.h>
 
@@ -32,6 +34,17 @@
 
 namespace dc::platform {
 volatile unsigned g_vgl_free[3] = {0, 0, 0};
+}
+
+// Ticks whose rendering was skipped (see RenderList), since the last profile line.
+static unsigned long long g_skipped_ticks_window = 0;
+// Set by MGEndFrame (mglib.cpp) when a tick's logic ran past its slot: that tick isn't rendered.
+extern "C" volatile int g_vita_tick_late = 0;
+extern "C" unsigned long long g_vita_wait_us = 0;
+static unsigned long long g_tick_wall_us = 0, g_last_begin_us = 0;
+static unsigned long long g_prof_slots[8] = {};
+extern "C" void VitaProfAdd(int slot, unsigned long long us) {
+    if (slot >= 0 && slot < 8) g_prof_slots[slot] += us;
 }
 
 // vitaGL built with LOG_ERRORS sends its messages here (see vita.cmake DC_VITA_VITAGL).
@@ -262,16 +275,28 @@ void PresentImage(VglTexture *image) {
     if (S().frames % 300 == 0 && S().frames > 0) {
         const double secs = (now - S().prof_window_start) / 1e6;
         std::fprintf(stderr, "prof: 300 presents in %.1f s (%.1f fps); per present: canonical %.1f ms, present+swap %.1f ms, "
-                     "game tick (logic + recording) %.1f ms over %.0f ticks, %.0f commands a tick, mesh cpu %.1f ms (colour cache %.0f hits / %.0f misses), palette conversions %.1f (%.0f KB, %.1f ms), mesh vertices %.0f, fbo binds %.1f\n",
+                     "tick wall %.1f ms (waiting %.1f ms), game tick (logic + recording) %.1f ms over %.0f ticks (%llu skipped), %.0f commands a tick, mesh cpu %.1f ms (colour cache %.0f hits / %.0f misses), palette conversions %.1f (%.0f KB, %.1f ms), mesh vertices %.0f, fbo binds %.1f\n",
                      secs, 300 / secs, S().prof_canonical_us / 300e3, S().prof_present_us / 300e3,
-                     S().prof_ticks ? S().prof_record_us / 1000.0 / S().prof_ticks : 0.0, static_cast<double>(S().prof_ticks),
+                     S().prof_ticks ? g_tick_wall_us / 1000.0 / S().prof_ticks : 0.0,
+                     S().prof_ticks ? g_vita_wait_us / 1000.0 / S().prof_ticks : 0.0,
+                     S().prof_ticks ? S().prof_record_us / 1000.0 / S().prof_ticks : 0.0, static_cast<double>(S().prof_ticks), static_cast<unsigned long long>(g_skipped_ticks_window),
                      S().prof_ticks ? static_cast<double>(S().prof_commands) / S().prof_ticks : 0.0,
                      S().prof_mesh_cpu_us / 300e3, S().prof_color_hits / 300.0, S().prof_color_misses / 300.0, S().prof_conversions / 300.0, S().prof_convert_texels * 4 / 300.0 / 1024,
                      S().prof_convert_us / 300e3, S().prof_mesh_vertices / 300.0, S().prof_fbo_binds / 300.0);
         S().prof_canonical_us = S().prof_present_us = S().prof_mesh_cpu_us = S().prof_convert_us = 0;
         S().prof_conversions = S().prof_convert_texels = S().prof_mesh_vertices = S().prof_fbo_binds = 0;
         S().prof_color_hits = S().prof_color_misses = 0;
+        if (S().prof_ticks) {
+            const double t = static_cast<double>(S().prof_ticks) * 1000.0;
+            std::fprintf(stderr, "prof:   per tick: endframe-to-recording-end %.2f ms, render tick %.2f ms, picks+pacing %.2f ms, "
+                         "present tick end %.2f ms, between frames %.2f ms\n",
+                         g_prof_slots[0] / t, g_prof_slots[1] / t, g_prof_slots[2] / t, g_prof_slots[3] / t, g_prof_slots[4] / t);
+        }
         S().prof_record_us = S().prof_commands = S().prof_ticks = 0;
+        g_skipped_ticks_window = 0;
+        for (auto &slot : g_prof_slots) slot = 0;
+        g_tick_wall_us = 0;
+        g_vita_wait_us = 0;
         S().prof_window_start = now;
     }
     if (++S().frames % 300 == 1) {
@@ -386,6 +411,10 @@ void CreateTargetGl(VglTexture &texture) {
     }
     texture.attached_depth = share ? S().main_depth : texture.depth;
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, texture.attached_depth);
+    // The Vita's GPU renders in tiles and by default drops a framebuffer's depth at the end of each
+    // scene, i.e. at every switch to another target. The game switches targets mid-frame (effects,
+    // copies) and then goes on drawing the room with the depth it had: keep it across scenes.
+    vglSetFramebufferStoreLoadMode(texture.fbo, GL_TRUE, GL_TRUE);
     GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     static int logged = 0;
     if (logged++ < 200) {
@@ -692,6 +721,9 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     if (vglInitExtended(8 * 1024 * 1024, kScreenWidth, kScreenHeight, 1 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) {
         std::fprintf(stderr, "gfx: vitaGL fell back to a smaller resolution than 960x544\n");
     }
+    // No wait for the vertical blank at a swap: the game's clock paces the ticks, and a frame that
+    // just misses a blank would otherwise wait a whole extra one (30 fps when 50 were possible).
+    vglWaitVblankStart(GL_FALSE);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
     glOrtho(0, kScreenWidth, kScreenHeight, 0, 0, -1); // pixels, y down; window depth = vertex z in [0, 1]
@@ -952,7 +984,9 @@ MeshHandle CreateMesh(std::span<const Vertex3D> vertices, std::span<const uint32
     return handle;
 }
 
-bool UpdateMeshVertices(MeshHandle mesh, uint32_t first, std::span<const Vertex3D> vertices) {
+bool RecordMeshUpdate(MeshHandle mesh, uint32_t first, std::span<const Vertex3D> vertices);
+
+bool ApplyMeshVertices(MeshHandle mesh, uint32_t first, std::span<const Vertex3D> vertices) {
     auto found = S().meshes.find(mesh);
     if (found == S().meshes.end()) {
         return false;
@@ -968,6 +1002,16 @@ bool UpdateMeshVertices(MeshHandle mesh, uint32_t first, std::span<const Vertex3
     }
     return true;
 }
+// A mesh is rewritten between the draws of a tick (one model drawn as several objects, a skinned
+// mesh per character): while recording, the rewrite becomes a command, so each draw sees the
+// vertices it was recorded with.
+bool UpdateMeshVertices(MeshHandle mesh, uint32_t first, std::span<const Vertex3D> vertices) {
+    if (RecordMeshUpdate(mesh, first, vertices)) {
+        return S().meshes.contains(mesh);
+    }
+    return ApplyMeshVertices(mesh, first, vertices);
+}
+
 void DestroyMesh(MeshHandle mesh) {
     auto found = S().meshes.find(mesh);
     if (found == S().meshes.end()) return;
@@ -1135,13 +1179,15 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
           float4 skin_weight, float4 skin_bone, uniform float4 bones[96],
 #endif
           uniform float4 params2, uniform float4 w0, uniform float4 w1, uniform float4 fogp,
+          uniform float4 cp0, uniform float4 cp1, uniform float4 params3,
+          uniform float4 s0, uniform float4 s1, uniform float4 s2, uniform float4 s3,
           uniform float4 m0, uniform float4 m1, uniform float4 m2, uniform float4 m3,
           uniform float4 n0, uniform float4 n1, uniform float4 n2,
           uniform float4 l0, uniform float4 l1, uniform float4 l2, uniform float4 l3,
           uniform float4 c0, uniform float4 c1, uniform float4 c2, uniform float4 c3,
           uniform float4 base, uniform float4 unlit, uniform float4 params,
           float4 out gl_Position : POSITION, float4 out vcolor : COLOR, float2 out vtex : TEXCOORD0,
-          float out vfog : TEXCOORD1)
+          float out vfog : TEXCOORD1, float3 out vclip : TEXCOORD2)
 {
 #if SKINNED
     float3 P = float3(0.0, 0.0, 0.0);
@@ -1189,6 +1235,13 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
         vfog = f / 255.0;
     }
     float4 p1 = float4(position, 1.0);
+    // kMeshClip0/1: kept where dot(plane, (p, 1)) >= 0, as gl_ClipDistance in mesh.vert.
+    vclip = float3(params3.x > 0.5 ? dot(cp0, p1) : 1.0, params3.y > 0.5 ? dot(cp1, p1) : 1.0, 1.0);
+    if (params3.z > 0.5) {
+        // kProg0Scissor: inside the six planes of clip_or_view's clip space.
+        float4 k = s0 * position.x + s1 * position.y + s2 * position.z + s3;
+        vclip.z = min(min(min(k.w - k.x, k.w + k.x), min(k.w - k.y, k.w + k.y)), min(k.w - k.z, k.w + k.z));
+    }
     if (params2.y > 1.5) {
         vtex = gl_Position.xy / gl_Position.w * 0.5 + 0.5 + texcoord; // kMeshScreenUv
     } else if (params2.y > 0.5) {
@@ -1200,9 +1253,11 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
 )";
 
 const char *kMeshFragmentCg = R"(
-float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, float vfog : TEXCOORD1, uniform sampler2D tex,
+float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, float vfog : TEXCOORD1, float3 vclip : TEXCOORD2,
+            uniform sampler2D tex,
             uniform float4 fparams, uniform float4 fogcol) : COLOR
 {
+    if (vclip.x < 0.0 || vclip.y < 0.0 || vclip.z < 0.0) discard;
     float4 c;
     if (fparams.x > 0.5) {
         float4 t = tex2D(tex, vtex);
@@ -1232,7 +1287,7 @@ float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, float vfog : TEXCOOR
 
 struct MeshProgram {
     GLuint program = 0;
-    GLint  m[4], n[3], l[4], c[4], base, unlit, params, params2, fparams, tex, bones, w0, w1, fogp, fogcol;
+    GLint  m[4], n[3], l[4], c[4], base, unlit, params, params2, fparams, tex, bones, w0, w1, fogp, fogcol, cp0, cp1, params3, s[4];
     bool   tried = false;
 };
 MeshProgram g_mesh_programs[2]; // plain, skinned
@@ -1287,6 +1342,13 @@ bool MeshProgramReady(bool skinned = false) {
     p.w0 = glGetUniformLocation(p.program, "w0");
     p.w1 = glGetUniformLocation(p.program, "w1");
     p.fogp = glGetUniformLocation(p.program, "fogp");
+    p.cp0 = glGetUniformLocation(p.program, "cp0");
+    p.cp1 = glGetUniformLocation(p.program, "cp1");
+    p.params3 = glGetUniformLocation(p.program, "params3");
+    for (int i = 0; i < 4; i++) {
+        char sname[4] = {'s', static_cast<char>('0' + i), 0, 0};
+        p.s[i] = glGetUniformLocation(p.program, sname);
+    }
     p.fogcol = glGetUniformLocation(p.program, "fogcol");
     p.bones = skinned ? glGetUniformLocation(p.program, "bones") : -1;
     p.tex = glGetUniformLocation(p.program, "tex");
@@ -1316,6 +1378,15 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
         glUniform4fv(p.fogcol, 1, color);
     }
     glUniform4fv(p.params2, 1, params2);
+    {
+        float params3[4] = {(mc.flags & kMeshClip0) ? 1.0f : 0.0f, (mc.flags & kMeshClip1) ? 1.0f : 0.0f,
+                            p0 != nullptr && (p0->flags & kProg0Scissor) != 0 ? 1.0f : 0.0f, 0};
+        if (params3[2] > 0.5f)
+            for (int i = 0; i < 4; i++) glUniform4fv(p.s[i], 1, p0->clip_or_view + i * 4);
+        glUniform4fv(p.params3, 1, params3);
+        if (params3[0] > 0.5f) glUniform4fv(p.cp0, 1, mc.clip_plane[0]);
+        if (params3[1] > 0.5f) glUniform4fv(p.cp1, 1, mc.clip_plane[1]);
+    }
     if (skinned) {
         static Prog0Palette identity = [] {
             Prog0Palette palette = {};
@@ -1745,7 +1816,7 @@ bool ExecSnapshot(TextureHandle dst) {
 namespace {
 
 struct Command {
-    enum class Kind { Draw, Clear, Blit, Snapshot, Mesh } kind;
+    enum class Kind { Draw, Clear, Blit, Snapshot, Mesh, MeshUpdate } kind;
     TextureHandle              target = kMainTarget;
     Primitive                  primitive = Primitive::Triangles;
     std::vector<Vertex2D>      vertices;
@@ -1772,7 +1843,7 @@ std::unordered_map<const DisplayList *, std::shared_ptr<Commands>> g_lists;
 std::shared_ptr<Commands>                                         g_recording;
 
 void DescribeCommand(const Command &c, int index) {
-    static const char *kinds[] = {"draw", "clear", "blit", "snapshot", "mesh"};
+    static const char *kinds[] = {"draw", "clear", "blit", "snapshot", "mesh", "meshupdate"};
     std::fprintf(stderr, "cmd %3d %-8s target %lu", index, kinds[static_cast<int>(c.kind)],
                  static_cast<unsigned long>(c.target));
     if (c.kind == Command::Kind::Draw || c.kind == Command::Kind::Mesh) {
@@ -1837,6 +1908,7 @@ void Run(const Commands &commands, bool draws_on_main_only) {
                 break;
             case Command::Kind::Blit: ExecBlit(c.src, c.src_rect, c.dst, c.dst_rect, c.filter); break;
             case Command::Kind::Snapshot: ExecSnapshot(c.dst); break;
+            case Command::Kind::MeshUpdate: ApplyMeshVertices(c.mesh, c.first, c.mesh_vertices); break;
             case Command::Kind::Mesh:
                 g_palette = c.palette.get();
                 if (c.mesh != kNullMesh) ExecMeshHandle(c.mesh, c.first, c.count, *c.mc, c.p0.get(), c.binding, c.state);
@@ -1899,6 +1971,15 @@ bool BlitTexture(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_r
 
 bool CopyTexture(TextureHandle src, Rect src_rect, TextureHandle dst, int32_t dst_x, int32_t dst_y) {
     return BlitTexture(src, src_rect, dst, {dst_x, dst_y, src_rect.w, src_rect.h}, Filter::Nearest);
+}
+
+bool RecordMeshUpdate(MeshHandle mesh, uint32_t first, std::span<const Vertex3D> vertices) {
+    if (!g_recording) return false;
+    Command &c = g_recording->emplace_back(Command{Command::Kind::MeshUpdate});
+    c.mesh = mesh;
+    c.first = first;
+    c.mesh_vertices.assign(vertices.begin(), vertices.end());
+    return true;
 }
 
 void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<const Vertex3D> vertices,
@@ -1977,7 +2058,11 @@ Interp2D  CurrentInterp2D() { return S().interp_2d; }
 
 void BeginRecording(RecordingKind kind) {
     TraceFirst("BeginRecording", g_trace_begin_recording);
-    if (kind == RecordingKind::Game) S().prof_record_start = sceKernelGetProcessTimeWide();
+    if (kind == RecordingKind::Game) {
+        S().prof_record_start = sceKernelGetProcessTimeWide();
+        if (g_last_begin_us != 0) g_tick_wall_us += S().prof_record_start - g_last_begin_us;
+        g_last_begin_us = S().prof_record_start;
+    }
     S().recording = true;
     S().target = kMainTarget;
     g_recording = std::make_shared<Commands>();
@@ -2005,6 +2090,12 @@ bool Recording() { return S().recording; }
 void CutInterpolation() {}
 void CutCameraInterpolation() {}
 
+// Frame skipping: the game's logic runs a fixed step per tick (60 a second); a tick that came in
+// late does its logic but neither renders nor presents, so the game keeps its speed when the Vita
+// can't draw every tick. Never two skipped ticks in a row.
+uint64_t g_last_present_us = 0;
+bool     g_skipping_tick = false, g_skipped_last = false;
+
 bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
     TraceFirst("RenderList", g_trace_render_list,
                options.canonical ? "(canonical)" : options.present ? "(display, present)" : "(display)");
@@ -2016,6 +2107,12 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         return false;
     }
     if (options.canonical) {
+        g_skipping_tick = g_vita_tick_late && !g_skipped_last;
+        g_skipped_last = g_skipping_tick;
+        if (g_skipping_tick) {
+            g_skipped_ticks_window++;
+            return true;
+        }
         const uint64_t canonical_start = sceKernelGetProcessTimeWide();
         StartTickImage();
         Run(*found->second, false);
@@ -2066,6 +2163,9 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         }
         return true;
     }
+    if (g_skipping_tick && options.present) {
+        return true; // this tick isn't shown (see the frame skipping above)
+    }
     // A display render: the tick image, with a host list or overlay drawn over it on a copy.
     const Commands *over = nullptr;
     if (options.host) {
@@ -2082,15 +2182,18 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         S().main_override = kNullTexture;
         image = Resolve(S().display);
     }
-    if (options.present) {
+    if (options.present && !g_skipping_tick) {
         PresentImage(image);
+        g_last_present_us = sceKernelGetProcessTimeWide();
     }
     return true;
 }
 
 bool PresentCanonical() {
     TraceFirst("PresentCanonical", g_trace_present_canonical);
+    if (g_skipping_tick) return true;
     PresentImage(Resolve(kMainTarget));
+    g_last_present_us = sceKernelGetProcessTimeWide();
     return true;
 }
 DisplayListStats ListStats(const DisplayList &) { return {}; }
