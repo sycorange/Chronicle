@@ -17,6 +17,7 @@
 
 #include <malloc.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cstdio>
@@ -29,11 +30,11 @@
 #include "vita_memory.hpp"
 
 // The newlib heap VitaSDK gives the program. The default is small; the game's arenas, the data
-// archive index and the decoded assets all come from here. 300 MB leaves room below the ~365 MB a
-// homebrew app can have for the stacks, SDL and the kernel's own use.
+// archive index and the decoded assets all come from here. The executable's own globals take another
+// ~35 MB (the PS2's 26 MB GlobalDataBuffer among them), so 240 MB keeps the total well inside the
+// ~365 MB extended-memory budget with room for stacks, SDL and the kernel's own use.
 extern "C" {
-int          _newlib_heap_size_user = 300 * 1024 * 1024;
-unsigned int sceUserMainThreadStackSize = 1 * 1024 * 1024;
+__attribute__((used)) int          _newlib_heap_size_user = 128 * 1024 * 1024;
 }
 
 namespace {
@@ -88,6 +89,12 @@ void MemoryLogger() {
 namespace dc::platform {
 
 int VitaMain(int argc, const char **argv, VitaRunFunction run) {
+    // A marker written before anything else, so a start that dies early still shows how far it got.
+    mkdir(kRoot, 0777);
+    if (std::FILE *marker = std::fopen("ux0:data/chronicle/started.txt", "w")) {
+        std::fprintf(marker, "VitaMain reached\n");
+        std::fclose(marker);
+    }
     // The game's logic ran on a 294 MHz PS2; give the Cortex-A9 its full 444 MHz.
     scePowerSetArmClockFrequency(444);
     scePowerSetBusClockFrequency(222);
@@ -103,9 +110,14 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
 
     std::thread memory_logger(MemoryLogger);
 
-    std::string data = std::string(kRoot) + "/data";
-    std::string save = std::string(kRoot) + "/save";
-    mkdir(save.c_str(), 0777);
+    // The engine's paths treat "ux0:..." as relative and prefix the working directory (app0:), so
+    // the game runs inside kRoot and names its folders relative to it.
+    if (chdir(kRoot) != 0) {
+        std::fprintf(stderr, "vita: cannot enter %s\n", kRoot);
+    }
+    std::string data = "data";
+    std::string save = "save";
+    mkdir((std::string(kRoot) + "/save").c_str(), 0777);
 
     std::vector<std::string> words;
     if (std::ifstream args_file(std::string(kRoot) + "/args.txt"); args_file) {
@@ -133,7 +145,9 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
     }
     args.push_back(nullptr);
 
-    std::fprintf(stderr, "vita: starting with data in %s\n", data.c_str());
+    char cwd[256] = {};
+    std::fprintf(stderr, "vita: working directory %s, data in %s\n", getcwd(cwd, sizeof(cwd)) ? cwd : "?",
+                 data.c_str());
     const int result = run(static_cast<int>(args.size()) - 1, args.data());
     std::fprintf(stderr, "vita: game returned %d\n", result);
 

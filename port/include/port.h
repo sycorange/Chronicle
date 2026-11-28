@@ -16,7 +16,9 @@
 #ifdef __APPLE__
 #undef __assert
 #endif
-#ifdef __APPLE__
+// Some game data is placed in .rodata by name but written at run time. Apple's linker rejects that,
+// and the Vita's loader refuses a code segment it makes writable, so the placement is dropped there.
+#if defined(__APPLE__) || defined(__vita__)
 #define section(name)
 #endif
 

@@ -15,5 +15,5 @@ cmake -S "$root" -B "$build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
     -DPLATFORM=VITA -DCMAKE_BUILD_TYPE=Release -DDC_BUILD_TESTS=OFF \
     -DKZ_PORT_BUILD_TIM2=ON
-cmake --build "$build" --target darkcloud.vpk -j "${JOBS:-$(nproc)}"
-echo "built $build/darkcloud.vpk"
+cmake --build "$build" --target darkcloud.vpk-vpk -j "${JOBS:-$(nproc)}"
+echo "built $build/port/darkcloud.vpk"

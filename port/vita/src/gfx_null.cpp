@@ -304,6 +304,10 @@ bool WritePng(const std::filesystem::path &, const uint8_t *, uint32_t, uint32_t
 
 // --- Display lists and interpolation ---------------------------------------------------------------
 
+// Nothing is recorded, so a list's containers keep the default memory resource.
+DisplayList::DisplayList() = default;
+DisplayList::~DisplayList() = default;
+
 void SetInterpKey(InterpKey key, bool no_interpolation, float, bool) {
     S().interp_key = key;
     S().no_interpolation = no_interpolation;
