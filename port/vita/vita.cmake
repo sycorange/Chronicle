@@ -49,7 +49,7 @@ function(dc_vita_vpk target)
         SceDisplay_stub SceGxm_stub SceHid_stub SceIme_stub SceKernelDmacMgr_stub SceMotion_stub
         ScePower_stub SceSysmodule_stub SceTouch_stub SceLibKernel_stub m)
     # Large-allocation tracer (vita/src/alloc_trace.cpp).
-    target_link_options(${target} PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=memalign -Wl,--wrap=aligned_alloc -Wl,--wrap=_malloc_r -Wl,--wrap=_calloc_r -Wl,--wrap=_realloc_r -Wl,--wrap=_memalign_r -Wl,--wrap=_Znwj -Wl,--wrap=_Znaj)
+    target_link_options(${target} PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=memalign -Wl,--wrap=aligned_alloc -Wl,--wrap=_malloc_r -Wl,--wrap=_calloc_r -Wl,--wrap=_realloc_r -Wl,--wrap=_memalign_r -Wl,--wrap=_Znwj -Wl,--wrap=_Znaj -Wl,--wrap=free -Wl,--wrap=_free_r -Wl,--wrap=_ZnwjSt11align_val_t -Wl,--wrap=_ZnajSt11align_val_t)
     vita_create_self(eboot.bin ${target} UNSAFE)
     # lang/ and glyphs/ are not bundled: an app0: holding them fails to launch (C1-2613-2). The game
     # also reads them from its save folder, so they are copied to ux0:data/chronicle/save/ instead

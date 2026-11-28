@@ -166,7 +166,13 @@ std::string Directory(const std::string &path) {
 
 // Bundles are parsed once and kept while they are among the last used: a character's model,
 // motions and weights come from one bundle, a placed motion's from two, and a scene file holds many.
+#ifdef __vita__
+// A parsed bundle (glTF plus its .game.json as a JSON tree) can take tens of megabytes; the Vita keeps
+// only the newest, and anything still using an older one holds it alive itself.
+constexpr std::size_t kKeptBundles = 3;
+#else
 constexpr std::size_t kKeptBundles = 16;
+#endif
 
 std::shared_ptr<const Bundle> LoadBundle(State &state, const std::string &path) {
     if (auto found = state.bundles.find(path); found != state.bundles.end()) {

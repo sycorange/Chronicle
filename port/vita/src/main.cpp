@@ -37,7 +37,10 @@ extern "C" {
 __attribute__((used)) int          _newlib_heap_size_user = 290 * 1024 * 1024;
 }
 
-namespace dc::platform { void VitaAllocTraceDump(std::FILE *log); }
+namespace dc::platform {
+void VitaAllocTraceDump(std::FILE *log);
+extern volatile unsigned g_vgl_free[3]; // vitaGL free memory (vram, ram, phycont), sampled by the renderer
+}
 
 namespace {
 
@@ -60,9 +63,11 @@ void LogMemory(std::FILE *log, unsigned seconds) {
 
     std::fprintf(log,
                  "t=%4us heap_used=%6.1f MB (peak %6.1f)  arenas=%6.1f MB (peak %6.1f)  "
-                 "free_user=%6.1f MB  free_cdram=%6.1f MB  cpu=%d MHz\n",
+                 "free_user=%6.1f MB  free_cdram=%6.1f MB  cpu=%d MHz  gl free vram %.1f ram %.1f phycont %.1f MB\n",
                  seconds, heap / 1048576.0, g_peak_heap / 1048576.0, arenas / 1048576.0, g_peak_arenas / 1048576.0,
-                 free_info.size_user / 1048576.0, free_info.size_cdram / 1048576.0, scePowerGetArmClockFrequency());
+                 free_info.size_user / 1048576.0, free_info.size_cdram / 1048576.0, scePowerGetArmClockFrequency(),
+                 dc::platform::g_vgl_free[0] / 1048576.0, dc::platform::g_vgl_free[1] / 1048576.0,
+                 dc::platform::g_vgl_free[2] / 1048576.0);
     std::fflush(log);
 }
 
@@ -72,7 +77,7 @@ void MemoryLogger() {
     if (log == nullptr) {
         return;
     }
-    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v21: shader fix). Newlib heap: %d MB.\n",
+    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v35: tracker rehash, audio count). Newlib heap: %d MB.\n",
                  _newlib_heap_size_user / (1024 * 1024));
     unsigned seconds = 0;
     while (g_running.load()) {
@@ -170,7 +175,8 @@ void VitaDisplaySize(int &width, int &height) {
     height = 544;
 }
 
-void VitaConfigureRenderer(gfx::RendererConfig &config) { config.render_scale = 544.0f / config.logical_height; }
+// GPU memory is short: render at the PS2's own 640x480 and stretch it at present.
+void VitaConfigureRenderer(gfx::RendererConfig &config) { config.render_scale = 1.0f; }
 
 void VitaShowMissingData() {
     std::fprintf(stderr,

@@ -15,6 +15,7 @@
 
 #include <vitaGL.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/ctrl.h>
 
 #include <algorithm>
 #include <array>
@@ -27,6 +28,10 @@
 #include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
+
+namespace dc::platform {
+volatile unsigned g_vgl_free[3] = {0, 0, 0};
+}
 
 namespace gfx {
 
@@ -49,6 +54,7 @@ struct VglTexture {
     bool                  is_target = false;
     GLuint                fbo = 0;      // render targets: the framebuffer drawing into gl
     GLuint                depth = 0;    // and its depth-stencil renderbuffer
+    GLuint                attached_depth = 0; // the depth attached now: its own, or the main image's
 };
 
 struct VglState {
@@ -63,6 +69,8 @@ struct VglState {
     TextureHandle                                     display = kNullTexture; // display renders: tick image + overlays
     TextureHandle                                     main_override = kNullTexture; // what kMainTarget means right now
     GLuint                                            bound_fbo = ~0u;        // what is bound now (~0: unknown)
+    GLuint                                            main_depth = 0;         // the main images' shared depth
+    uint32_t                                          main_w = 0, main_h = 0;
     float                                             target_sx = 1.0f, target_sy = 1.0f; // logical to target pixels
     TextureHandle                                     next_texture = 3;
     MeshHandle                                        next_mesh = 1;
@@ -163,6 +171,28 @@ void StartTickImage() {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 }
 
+// Render targets the game destroyed, kept for reuse: deleting framebuffers in vitaGL while scenes
+// still refer to them crashes the GPU driver, and the game recreates the same sizes often.
+struct SpareTarget {
+    GLsizei w, h;
+    bool    shared_depth;
+    GLuint  gl, fbo, depth, attached_depth;
+};
+std::vector<SpareTarget> g_spare_targets;
+// Destroyed targets wait for the next present to be deleted, when no scene uses them any more.
+std::vector<SpareTarget> g_doomed_targets;
+
+void DeleteDoomedTargets() {
+    if (g_doomed_targets.empty()) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    for (const SpareTarget &t : g_doomed_targets) {
+        glDeleteFramebuffers(1, &t.fbo);
+        if (t.depth != 0) glDeleteRenderbuffers(1, &t.depth);
+        if (t.gl != 0) glDeleteTextures(1, &t.gl);
+    }
+    g_doomed_targets.clear();
+}
+
 void DrawImageToScreen(VglTexture *image);
 bool BindTarget(VglTexture *texture);
 
@@ -197,6 +227,13 @@ void PresentImage(VglTexture *image) {
     const uint64_t present_start = sceKernelGetProcessTimeWide();
     DrawImageToScreen(image);
     vglSwapBuffers(GL_FALSE);
+    DeleteDoomedTargets();
+    S().bound_fbo = ~0u;
+    if (S().frames % 60 == 0) { // vitaGL's allocator is not safe to query from another thread
+        dc::platform::g_vgl_free[0] = static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM));
+        dc::platform::g_vgl_free[1] = static_cast<unsigned>(vglMemFree(VGL_MEM_RAM));
+        dc::platform::g_vgl_free[2] = static_cast<unsigned>(vglMemFree(VGL_MEM_PHYCONT));
+    }
     const uint64_t now = sceKernelGetProcessTimeWide();
     S().prof_present_us += now - present_start;
     if (S().frames % 300 == 0 && S().frames > 0) {
@@ -217,6 +254,23 @@ void PresentImage(VglTexture *image) {
                      static_cast<unsigned long long>(S().frames), static_cast<unsigned long long>(S().draws_this_frame),
                      static_cast<unsigned long>(S().textures.size()), static_cast<unsigned long long>(S().skipped_target),
                      static_cast<unsigned long long>(S().skipped_texture), static_cast<unsigned long long>(S().skipped_other));
+        {
+            size_t texture_bytes = 0, target_bytes = 0, targets = 0, meshes_bytes = 0;
+            for (const auto &[handle, t] : S().textures) {
+                const size_t bytes = static_cast<size_t>(t.info.pixel_width) * t.info.pixel_height * 4;
+                if (t.fbo != 0) { target_bytes += bytes * (t.depth != 0 ? 2 : 1); targets++; }
+                else if (t.gl != 0) texture_bytes += bytes;
+            }
+            size_t spare_bytes = 0;
+            for (const SpareTarget &spare : g_spare_targets)
+                spare_bytes += static_cast<size_t>(spare.w) * spare.h * 4 * (spare.depth != 0 ? 2 : 1);
+            for (const auto &[handle, mesh] : S().meshes)
+                for (const auto &[key, range] : mesh.ranges) meshes_bytes += static_cast<size_t>(range.color_key) * sizeof(Vertex3D);
+            std::fprintf(stderr, "gfx:   gpu: textures %.1f MB, %u targets %.1f MB, %u spares %.1f MB, mesh buffers ~%.1f MB, "
+                         "vram free %.1f MB\n", texture_bytes / 1048576.0, static_cast<unsigned>(targets), target_bytes / 1048576.0,
+                         static_cast<unsigned>(g_spare_targets.size()), spare_bytes / 1048576.0, meshes_bytes / 1048576.0,
+                         vglMemFree(VGL_MEM_VRAM) / 1048576.0);
+        }
         std::fprintf(stderr, "gfx:   meshes since last: %llu plain, %llu prog0, %llu skinned skipped\n",
                      static_cast<unsigned long long>(S().mesh_draws), static_cast<unsigned long long>(S().prog0_draws),
                      static_cast<unsigned long long>(S().skinned_skipped));
@@ -237,11 +291,57 @@ VglTexture *Resolve(TextureHandle handle) {
 }
 
 // Makes the GL texture and framebuffer of a render target.
+
 void CreateTargetGl(VglTexture &texture) {
     const GLsizei w = std::max(1u, texture.info.pixel_width), h = std::max(1u, texture.info.pixel_height);
+    {
+        const bool want_shared = texture.info.shares_main_depth && S().main_depth != 0 &&
+                                 static_cast<uint32_t>(w) == S().main_w && static_cast<uint32_t>(h) == S().main_h;
+        for (size_t i = 0; i < g_spare_targets.size(); i++) {
+            const SpareTarget &spare = g_spare_targets[i];
+            if (spare.w == w && spare.h == h && spare.shared_depth == want_shared) {
+                texture.gl = spare.gl;
+                texture.fbo = spare.fbo;
+                texture.depth = spare.depth;
+                texture.attached_depth = spare.attached_depth;
+                g_spare_targets.erase(g_spare_targets.begin() + static_cast<long>(i));
+                S().bound_fbo = ~0u;
+                glBindFramebuffer(GL_FRAMEBUFFER, texture.fbo);
+                glViewport(0, 0, w, h);
+                glDisable(GL_SCISSOR_TEST);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glClearColor(0, 0, 0, 0);
+                glClear(GL_COLOR_BUFFER_BIT); // the shared main depth is left alone
+                if (!want_shared) {
+                    glDepthMask(GL_TRUE);
+                    glClearDepth(1.0);
+                    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+                }
+                return;
+            }
+        }
+    }
+    // Colour and depth need about 8 bytes a pixel; keep a margin for the game's textures.
+    const size_t need = static_cast<size_t>(w) * h * 8 + 2 * 1024 * 1024;
+    if (vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) < need) {
+        std::fprintf(stderr, "gfx: no memory for a %dx%d render target (vram free %.1f MB, ram %.1f MB, %u spares)\n",
+                     w, h, vglMemFree(VGL_MEM_VRAM) / 1048576.0, vglMemFree(VGL_MEM_RAM) / 1048576.0,
+                     static_cast<unsigned>(g_spare_targets.size()));
+        return;
+    }
+    while (glGetError() != GL_NO_ERROR) {
+    }
     glGenTextures(1, &texture.gl);
     glBindTexture(GL_TEXTURE_2D, texture.gl);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    if (glGetError() != GL_NO_ERROR || vglGetTexDataPointer(GL_TEXTURE_2D) == nullptr) {
+        // Out of GPU memory: no target (draws into it are skipped) rather than a framebuffer on nothing.
+        std::fprintf(stderr, "gfx: no memory for a %dx%d render target (vram free %.1f MB, ram %.1f MB)\n", w, h,
+                     vglMemFree(VGL_MEM_VRAM) / 1048576.0, vglMemFree(VGL_MEM_RAM) / 1048576.0);
+        glDeleteTextures(1, &texture.gl);
+        texture.gl = 0;
+        return;
+    }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -249,15 +349,23 @@ void CreateTargetGl(VglTexture &texture) {
     glGenFramebuffers(1, &texture.fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, texture.fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture.gl, 0);
-    glGenRenderbuffers(1, &texture.depth);
-    glBindRenderbuffer(GL_RENDERBUFFER, texture.depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, texture.depth);
+    // The main images share one depth, and so do targets that share the main depth (the depth of
+    // field's "beyond" image tests against the scene's depth); attached once, as re-attaching leaks.
+    const bool share = texture.info.shares_main_depth && S().main_depth != 0 &&
+                       static_cast<uint32_t>(w) == S().main_w && static_cast<uint32_t>(h) == S().main_h;
+    if (!share) {
+        glGenRenderbuffers(1, &texture.depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, texture.depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+    }
+    texture.attached_depth = share ? S().main_depth : texture.depth;
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, texture.attached_depth);
     GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     static int logged = 0;
-    if (logged++ < 12) {
-        std::fprintf(stderr, "gfx: render target %dx%d (logical %ux%u): fbo %u status %#x\n", w, h, texture.info.width,
-                     texture.info.height, texture.fbo, status);
+    if (logged++ < 200) {
+        std::fprintf(stderr, "gfx: render target %dx%d (logical %ux%u): fbo %u status %#x, vram free %.1f MB, %u spares\n",
+                     w, h, texture.info.width, texture.info.height, texture.fbo, status,
+                     vglMemFree(VGL_MEM_VRAM) / 1048576.0, static_cast<unsigned>(g_spare_targets.size()));
     }
     S().bound_fbo = ~0u;
     // A new target starts cleared, as Vulkan's do.
@@ -342,7 +450,7 @@ void DrawImageToScreen(VglTexture *image) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     S().target_sx = S().target_sy = 1.0f;
-    const float w = static_cast<float>(image->info.pixel_width), h = static_cast<float>(image->info.pixel_height);
+    const float w = S().config.logical_width * FrameScale(), h = static_cast<float>(kScreenHeight);
     DrawTexturedQuad((kScreenWidth - w) / 2.0f, 0, w, h, 0, 0, 1, 1, 1, 1);
     S().bound_fbo = ~0u;
 }
@@ -414,24 +522,32 @@ void ApplyBlend(const DrawState &state) {
         return;
     }
     const GsBlend &b = state.alpha;
-    glEnable(GL_BLEND);
-    glBlendEquation(GL_FUNC_ADD);
-    if (b.a == 0 && b.b == 1 && b.d == 1) {
-        glBlendFunc(BlendFactorC(b.c, false), BlendFactorC(b.c, true)); // mix
-    } else if (b.a == 0 && b.b == 2 && b.d == 1) {
-        glBlendFunc(BlendFactorC(b.c, false), GL_ONE); // add
-    } else if (b.a == 0 && b.b == 2 && b.d == 2) {
-        glBlendFunc(BlendFactorC(b.c, false), GL_ZERO);
-    } else if (b.a == 1 && b.b == 0 && b.d == 0) {
-        glBlendFunc(BlendFactorC(b.c, true), BlendFactorC(b.c, false));
-    } else if (b.a == 2 && b.b == 0 && b.d == 1) {
-        glBlendEquation(GL_FUNC_REVERSE_SUBTRACT); // dst - src * C
-        glBlendFunc(BlendFactorC(b.c, false), GL_ONE);
-    } else if (b.a == 1 && b.b == 2 && b.d == 0) {
-        glBlendFunc(GL_ONE, BlendFactorC(b.c, false)); // src + dst * C
-    } else {
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    const GLenum   C = BlendFactorC(b.c, false), C1 = BlendFactorC(b.c, true);
+    GLenum         eq = GL_FUNC_ADD, sf = GL_SRC_ALPHA, df = GL_ONE_MINUS_SRC_ALPHA;
+    // A, B, D: 0 Cs, 1 Cd, 2 zero.
+    const int key = b.a * 100 + b.b * 10 + b.d;
+    switch (key) {
+        case 11: sf = C; df = C1; break;                               // (Cs - Cd) C + Cd: mix
+        case 21: sf = C; df = GL_ONE; break;                           // Cs C + Cd: add
+        case 22: sf = C; df = GL_ZERO; break;                          // Cs C
+        case 20: sf = GL_ONE; df = GL_ZERO; break;                     // Cs C + Cs ~ Cs (rare)
+        case 100: sf = C1; df = C; break;                              // (Cd - Cs) C + Cs
+        case 120: sf = GL_ONE; df = C; break;                          // Cd C + Cs
+        case 122: sf = GL_ZERO; df = C; break;                         // Cd C
+        case 121: sf = GL_ZERO; df = GL_ONE; break;                    // Cd (1 + C): Cd, near enough
+        case 201: eq = GL_FUNC_REVERSE_SUBTRACT; sf = C; df = GL_ONE; break; // Cd - Cs C
+        case 211: sf = GL_ZERO; df = C1; break;                        // Cd (1 - C): darken
+        case 12: eq = GL_FUNC_SUBTRACT; sf = C; df = C; break;         // (Cs - Cd) C
+        case 202: case 212: sf = GL_ZERO; df = GL_ZERO; break;         // negative: black
+        case 221: sf = GL_ZERO; df = GL_ONE; break;                    // Cd
+        case 220: sf = GL_ONE; df = GL_ZERO; break;                    // Cs
+        case 222: sf = GL_ZERO; df = GL_ZERO; break;                   // 0
+        case 101: sf = C1; df = C; break;                              // (Cd - Cs) C + Cd ~ approximation
+        default: break;
     }
+    glEnable(GL_BLEND);
+    glBlendEquation(eq);
+    glBlendFunc(sf, df);
 }
 
 void ApplyState(const DrawState &state) {
@@ -560,15 +676,23 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     S().ready = true;
     // The main image is drawn off screen at the letterboxed size, then copied to the screen at present;
     // two of them so the last frame stays readable as kPreviousFrame.
-    const uint32_t main_w = static_cast<uint32_t>(std::lround(config.logical_width * FrameScale()));
+    // The main images at the render scale (1: the PS2's 640x480; GPU memory is short), stretched to
+    // the letterboxed screen at present.
+    const uint32_t main_w = static_cast<uint32_t>(std::lround(config.logical_width * S().render_scale));
+    const uint32_t main_h = static_cast<uint32_t>(std::lround(config.logical_height * S().render_scale));
+    S().main_w = main_w;
+    S().main_h = main_h;
+    glGenRenderbuffers(1, &S().main_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, S().main_depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, main_w, main_h);
     for (TextureHandle &canonical : S().canonical) {
         canonical = AddTexture({static_cast<uint32_t>(config.logical_width), static_cast<uint32_t>(config.logical_height),
-                                main_w, kScreenHeight, TextureFormat::Rgba8, 1, true, true, false, true});
+                                main_w, main_h, TextureFormat::Rgba8, 1, true, true, true, true});
         S().textures[canonical].is_target = true;
         CreateTargetGl(S().textures[canonical]);
     }
     S().display = AddTexture({static_cast<uint32_t>(config.logical_width), static_cast<uint32_t>(config.logical_height),
-                              main_w, kScreenHeight, TextureFormat::Rgba8, 1, true, true, false, true});
+                              main_w, main_h, TextureFormat::Rgba8, 1, true, true, false, true});
     S().textures[S().display].is_target = true;
     CreateTargetGl(S().textures[S().display]);
     std::fprintf(stderr, "gfx: vitaGL ready, logical %.0fx%.0f at scale %.3f\n", config.logical_width,
@@ -685,12 +809,23 @@ void DestroyTexture(TextureHandle texture) {
         return;
     }
     if (auto found = S().textures.find(texture); found != S().textures.end()) {
-        if (found->second.fbo != 0) {
-            if (S().bound_fbo == found->second.fbo) S().bound_fbo = ~0u;
-            glDeleteFramebuffers(1, &found->second.fbo);
-            glDeleteRenderbuffers(1, &found->second.depth);
+        VglTexture &gone = found->second;
+        if (gone.fbo != 0) {
+            // Kept for the next target of its size (see g_spare_targets).
+            if (S().bound_fbo == gone.fbo) S().bound_fbo = ~0u;
+            // A few of each size stay for reuse; the rest are deleted after the next present.
+            int same = 0;
+            for (const SpareTarget &spare : g_spare_targets)
+                if (spare.w == static_cast<GLsizei>(std::max(1u, gone.info.pixel_width)) &&
+                    spare.h == static_cast<GLsizei>(std::max(1u, gone.info.pixel_height)))
+                    same++;
+            (same >= 1 ? g_doomed_targets : g_spare_targets).push_back({static_cast<GLsizei>(std::max(1u, gone.info.pixel_width)),
+                                       static_cast<GLsizei>(std::max(1u, gone.info.pixel_height)),
+                                       gone.attached_depth != gone.depth, gone.gl, gone.fbo, gone.depth,
+                                       gone.attached_depth});
+        } else if (gone.gl != 0) {
+            glDeleteTextures(1, &gone.gl);
         }
-        if (found->second.gl != 0) glDeleteTextures(1, &found->second.gl);
     }
     S().textures.erase(texture);
     std::erase_if(S().named, [&](const auto &entry) { return entry.second == texture; });
@@ -705,6 +840,10 @@ bool UpdateTexture(TextureHandle handle, uint32_t mip, uint32_t x, uint32_t y, u
     VglTexture &texture = found->second;
     uint32_t    stride = row_length ? row_length : w;
     uint32_t    tw = texture.info.pixel_width;
+    // Clamp to the texture: vitaGL's release build does not check.
+    if (x >= tw || y >= texture.info.pixel_height) return true;
+    w = std::min(w, tw - x);
+    h = std::min(h, texture.info.pixel_height - y);
     if (texture.indexed) {
         const auto *src = static_cast<const uint8_t *>(pixels);
         for (uint32_t row = 0; row < h && y + row < texture.info.pixel_height; row++) {
@@ -957,6 +1096,10 @@ void Prog0Color(const Vertex3D &v, const Prog0Constants &p0, uint32_t face, floa
 
 const char *kMeshVertexCg = R"(
 void main(float3 position, float3 normal, float2 texcoord, float4 color,
+#if SKINNED
+          float4 skin_weight, float4 skin_bone, uniform float4 bones[96],
+#endif
+          uniform float4 params2, uniform float4 w0, uniform float4 w1,
           uniform float4 m0, uniform float4 m1, uniform float4 m2, uniform float4 m3,
           uniform float4 n0, uniform float4 n1, uniform float4 n2,
           uniform float4 l0, uniform float4 l1, uniform float4 l2, uniform float4 l3,
@@ -964,12 +1107,32 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
           uniform float4 base, uniform float4 unlit, uniform float4 params,
           float4 out gl_Position : POSITION, float4 out vcolor : COLOR, float2 out vtex : TEXCOORD0)
 {
+#if SKINNED
+    float3 P = float3(0.0, 0.0, 0.0);
+    float3 N = float3(0.0, 0.0, 0.0);
+    for (int i = 0; i < 4; i++) {
+        float w = skin_weight[i];
+        int b = (int)min(skin_bone[i], 31.0) * 3;
+        float4 r0 = bones[b];
+        float4 r1 = bones[b + 1];
+        float4 r2 = bones[b + 2];
+        float4 pw = float4(position * w, w);
+        P += float3(dot(r0, pw), dot(r1, pw), dot(r2, pw));
+        float3 nw = normal * w;
+        float3 k0 = float3(r0.x, r1.x, r2.x);
+        float3 k1 = float3(r0.y, r1.y, r2.y);
+        float3 k2 = float3(r0.z, r1.z, r2.z);
+        N += k0 * nw.x + k1 * nw.y + (i == 3 ? k1 : k2) * nw.z; // retail reads column 1 for influence 3
+    }
+    position = P;
+    normal = N;
+#endif
     gl_Position = m0 * position.x + m1 * position.y + m2 * position.z + m3;
     float4 c = unlit;
     if (params.x > 0.5) {
         float3 n = n0.xyz * normal.x + n1.xyz * normal.y + n2.xyz * normal.z;
         float len = length(n);
-        if (len > 0.0) n = n / len;
+        if (params2.x > 0.5 && len > 0.0) n = n / len;
         c = base;
         c += c0 * max(dot(n, l0.xyz), 0.0);
         c += c1 * max(dot(n, l1.xyz), 0.0);
@@ -981,7 +1144,14 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
         c = min(c * color * 1.9921875, params.w);
     }
     vcolor = clamp(c * params.z, 0.0, 1.0);
-    vtex = texcoord;
+    float4 p1 = float4(position, 1.0);
+    if (params2.y > 1.5) {
+        vtex = gl_Position.xy / gl_Position.w * 0.5 + 0.5 + texcoord; // kMeshScreenUv
+    } else if (params2.y > 0.5) {
+        vtex = float2(dot(w0, p1), dot(w1, p1)); // kMeshWorldUv
+    } else {
+        vtex = texcoord;
+    }
 }
 )";
 
@@ -1016,13 +1186,14 @@ float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, uniform sampler2D te
 
 struct MeshProgram {
     GLuint program = 0;
-    GLint  m[4], n[3], l[4], c[4], base, unlit, params, fparams, tex;
+    GLint  m[4], n[3], l[4], c[4], base, unlit, params, params2, fparams, tex, bones, w0, w1;
     bool   tried = false;
 };
-MeshProgram g_mesh_program;
+MeshProgram g_mesh_programs[2]; // plain, skinned
+const Prog0Palette *g_palette = nullptr; // the palette of the mesh draw being run
 
-bool MeshProgramReady() {
-    MeshProgram &p = g_mesh_program;
+bool MeshProgramReady(bool skinned = false) {
+    MeshProgram &p = g_mesh_programs[skinned ? 1 : 0];
     if (p.tried) return p.program != 0;
     p.tried = true;
     auto compile = [](GLenum type, const char *source) -> GLuint {
@@ -1039,7 +1210,8 @@ bool MeshProgramReady() {
         }
         return shader;
     };
-    GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, kMeshVertexCg);
+    std::string vertex_source = std::string(skinned ? "#define SKINNED 1\n" : "#define SKINNED 0\n") + kMeshVertexCg;
+    GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, vertex_source.c_str());
     GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, kMeshFragmentCg);
     if (!vs || !fs) return false;
     p.program = glCreateProgram();
@@ -1049,6 +1221,10 @@ bool MeshProgramReady() {
     glBindAttribLocation(p.program, 1, "normal");
     glBindAttribLocation(p.program, 2, "texcoord");
     glBindAttribLocation(p.program, 3, "color");
+    if (skinned) {
+        glBindAttribLocation(p.program, 4, "skin_weight");
+        glBindAttribLocation(p.program, 5, "skin_bone");
+    }
     glLinkProgram(p.program);
     char name[8];
     for (int i = 0; i < 4; i++) {
@@ -1061,17 +1237,40 @@ bool MeshProgramReady() {
     p.unlit = glGetUniformLocation(p.program, "unlit");
     p.params = glGetUniformLocation(p.program, "params");
     p.fparams = glGetUniformLocation(p.program, "fparams");
+    p.params2 = glGetUniformLocation(p.program, "params2");
+    p.w0 = glGetUniformLocation(p.program, "w0");
+    p.w1 = glGetUniformLocation(p.program, "w1");
+    p.bones = skinned ? glGetUniformLocation(p.program, "bones") : -1;
     p.tex = glGetUniformLocation(p.program, "tex");
-    std::fprintf(stderr, "gfx: mesh shader ready (program %u, m0 %d base %d fparams %d)\n", p.program, p.m[0], p.base,
+    std::fprintf(stderr, "gfx: mesh shader%s ready (program %u, m0 %d base %d fparams %d)\n", skinned ? " (skinned)" : "", p.program, p.m[0], p.base,
                  p.fparams);
     return true;
 }
 
 // Draws a mesh with the shader; vertices is the expanded (unindexed) list, or a VBO when vbo != 0.
 void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float projection[16], const MeshConstants &mc,
-                 const Prog0Constants *p0, uint32_t face, bool textured, const DrawState &state) {
-    MeshProgram &p = g_mesh_program;
+                 const Prog0Constants *p0, uint32_t face, bool textured, const DrawState &state, bool skinned = false) {
+    MeshProgram &p = g_mesh_programs[skinned ? 1 : 0];
     glUseProgram(p.program);
+    float params2[4] = {p0 == nullptr ? 1.0f : 0.0f, 0, 0, 0}; // normalise normals (mesh.vert), not prog0's
+    if (p0 == nullptr && (mc.flags & kMeshWorldUv) != 0) {
+        params2[1] = 1.0f;
+        glUniform4fv(p.w0, 1, mc.world_uv[0]);
+        glUniform4fv(p.w1, 1, mc.world_uv[1]);
+    } else if (p0 == nullptr && (mc.flags & kMeshScreenUv) != 0) {
+        params2[1] = 2.0f;
+    }
+    glUniform4fv(p.params2, 1, params2);
+    if (skinned) {
+        static Prog0Palette identity = [] {
+            Prog0Palette palette = {};
+            for (auto &bone : palette.bones)
+                for (int row = 0; row < 3; row++) bone[row][row] = 1.0f;
+            return palette;
+        }();
+        const Prog0Palette *palette = g_palette != nullptr ? g_palette : &identity;
+        glUniform4fv(p.bones, kProg0Bones * 3, &palette->bones[0][0][0]);
+    }
     for (int i = 0; i < 4; i++) glUniform4fv(p.m[i], 1, projection + i * 4);
     float zero[4] = {0, 0, 0, 0};
     float params[4] = {0, 0, 0, 0}; // lit, vertex colour, output scale, cap
@@ -1138,16 +1337,27 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
     glUniform4fv(p.fparams, 1, fparams);
     glDisable(GL_ALPHA_TEST);
     const auto *base_pointer = reinterpret_cast<const uint8_t *>(vbo ? nullptr : vertices);
+    const GLsizei stride = static_cast<GLsizei>(sizeof(Vertex3D) * (skinned ? 2 : 1));
     if (vbo) glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex3D), base_pointer + offsetof(Vertex3D, position));
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex3D), base_pointer + offsetof(Vertex3D, normal));
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex3D), base_pointer + offsetof(Vertex3D, uv));
-    glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex3D), base_pointer + offsetof(Vertex3D, color));
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, base_pointer + offsetof(Vertex3D, position));
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, base_pointer + offsetof(Vertex3D, normal));
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, base_pointer + offsetof(Vertex3D, uv));
+    glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, base_pointer + offsetof(Vertex3D, color));
+    if (skinned) {
+        glEnableVertexAttribArray(4);
+        glEnableVertexAttribArray(5);
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, base_pointer + sizeof(Vertex3D) + offsetof(Prog0Skin, weight));
+        glVertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, base_pointer + sizeof(Vertex3D) + offsetof(Prog0Skin, bone));
+    }
     glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(count));
+    if (skinned) {
+        glDisableVertexAttribArray(4);
+        glDisableVertexAttribArray(5);
+    }
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
     glDisableVertexAttribArray(2);
@@ -1188,7 +1398,8 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
     if (!S().ready || count == 0 || !BindCurrentTarget()) {
         return;
     }
-    if (p0 != nullptr && (p0->flags & kProg0Skinned) != 0) {
+    const bool skinned = p0 != nullptr && (p0->flags & kProg0Skinned) != 0;
+    if (skinned && !MeshProgramReady(true)) {
         S().skinned_skipped++;
         return;
     }
@@ -1202,7 +1413,7 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
     float projection[16];
     std::memcpy(projection, mc.mvp, sizeof projection);
     for (int c = 0; c < 4; c++) projection[c * 4 + 2] = mc.mvp[c * 4 + 3] - 2.0f * mc.mvp[c * 4 + 2];
-    if (MeshProgramReady()) {
+    if (skinned || MeshProgramReady()) {
         const uint64_t gpu_start = sceKernelGetProcessTimeWide();
         GLuint vbo = 0;
         const Vertex3D *expanded = nullptr;
@@ -1214,7 +1425,15 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
             list->reserve(count);
             for (uint32_t i = first; i < first + count; i++) {
                 const uint32_t index = indices != nullptr ? indices[i] : i;
-                if (index < vertex_count) list->push_back(vertices[index]);
+                if (skinned) {
+                    // Pairs: the vertex, then its skin.
+                    if (index * 2 + 1 < vertex_count) {
+                        list->push_back(vertices[index * 2]);
+                        list->push_back(vertices[index * 2 + 1]);
+                    }
+                } else if (index < vertex_count) {
+                    list->push_back(vertices[index]);
+                }
             }
             S().prof_mesh_vertices += count;
         }
@@ -1225,7 +1444,7 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
                 glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizei>(list->size() * sizeof(Vertex3D)), list->data(),
                              GL_STATIC_DRAW);
                 glBindBuffer(GL_ARRAY_BUFFER, 0);
-                range->color_key = list->size(); // vertex count, kept for drawing
+                range->color_key = list->size() / (skinned ? 2 : 1); // vertex count, kept for drawing
                 list->clear();
                 list->shrink_to_fit();
             }
@@ -1233,10 +1452,10 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
             expanded_count = static_cast<size_t>(range->color_key);
         } else {
             expanded = list->data();
-            expanded_count = list->size();
+            expanded_count = list->size() / (skinned ? 2 : 1);
         }
         S().prof_mesh_cpu_us += sceKernelGetProcessTimeWide() - gpu_start;
-        DrawMeshGpu(expanded, expanded_count, vbo, projection, mc, p0, state.prog0_face, textured, state);
+        DrawMeshGpu(expanded, expanded_count, vbo, projection, mc, p0, state.prog0_face, textured, state, skinned);
         if (p0 != nullptr) S().prog0_draws++; else S().mesh_draws++;
         return;
     }
@@ -1440,6 +1659,7 @@ struct Command {
     std::vector<uint32_t>      mesh_indices;
     std::shared_ptr<MeshConstants>  mc;
     std::shared_ptr<Prog0Constants> p0;
+    std::shared_ptr<Prog0Palette>   palette;
 };
 
 using Commands = std::vector<Command>;
@@ -1513,9 +1733,11 @@ void Run(const Commands &commands, bool draws_on_main_only) {
             case Command::Kind::Blit: ExecBlit(c.src, c.src_rect, c.dst, c.dst_rect, c.filter); break;
             case Command::Kind::Snapshot: ExecSnapshot(c.dst); break;
             case Command::Kind::Mesh:
+                g_palette = c.palette.get();
                 if (c.mesh != kNullMesh) ExecMeshHandle(c.mesh, c.first, c.count, *c.mc, c.p0.get(), c.binding, c.state);
                 else ExecMesh(c.mesh_vertices.data(), c.mesh_vertices.size(), c.mesh_indices.data(), 0,
                               static_cast<uint32_t>(c.mesh_indices.size()), *c.mc, c.p0.get(), c.binding, c.state);
+                g_palette = nullptr;
                 break;
         }
     }
@@ -1576,8 +1798,9 @@ bool CopyTexture(TextureHandle src, Rect src_rect, TextureHandle dst, int32_t ds
 
 void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<const Vertex3D> vertices,
                      std::span<const uint32_t> indices, const MeshConstants &mc, const Prog0Constants *p0,
-                     const TextureBinding &binding, const DrawState &state) {
+                     const TextureBinding &binding, const DrawState &state, const Prog0Palette *palette = nullptr) {
     if (!g_recording) {
+        g_palette = palette;
         if (mesh != kNullMesh) ExecMeshHandle(mesh, first, count, mc, p0, binding, state);
         else ExecMesh(vertices.data(), vertices.size(), indices.data(), 0, static_cast<uint32_t>(indices.size()), mc, p0,
                       binding, state);
@@ -1594,6 +1817,7 @@ void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<
     }
     c.mc = std::make_shared<MeshConstants>(mc);
     if (p0 != nullptr) c.p0 = std::make_shared<Prog0Constants>(*p0);
+    if (palette != nullptr) c.palette = std::make_shared<Prog0Palette>(*palette);
     c.binding = binding;
     c.state = state;
 }
@@ -1607,13 +1831,13 @@ void DrawMeshImmediate(std::span<const Vertex3D> vertices, std::span<const uint3
     RecordOrRunMesh(kNullMesh, 0, 0, vertices, indices, mc, nullptr, binding, state);
 }
 void DrawMeshProg0(MeshHandle mesh, uint32_t first, uint32_t count, const MeshConstants &mc, const Prog0Constants &p0,
-                   const TextureBinding &binding, const DrawState &state, const MeshTransform *, const Prog0Palette *) {
-    RecordOrRunMesh(mesh, first, count, {}, {}, mc, &p0, binding, state);
+                   const TextureBinding &binding, const DrawState &state, const MeshTransform *, const Prog0Palette *palette) {
+    RecordOrRunMesh(mesh, first, count, {}, {}, mc, &p0, binding, state, palette);
 }
 void DrawMeshImmediateProg0(std::span<const Vertex3D> vertices, std::span<const uint32_t> indices,
                             const MeshConstants &mc, const Prog0Constants &p0, const TextureBinding &binding,
-                            const DrawState &state, const MeshTransform *, const Prog0Palette *) {
-    RecordOrRunMesh(kNullMesh, 0, 0, vertices, indices, mc, &p0, binding, state);
+                            const DrawState &state, const MeshTransform *, const Prog0Palette *palette) {
+    RecordOrRunMesh(kNullMesh, 0, 0, vertices, indices, mc, &p0, binding, state, palette);
 }
 
 bool SnapshotFrame(TextureHandle dst) {
@@ -1685,7 +1909,33 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         Run(*found->second, false);
         S().prof_canonical_us += sceKernelGetProcessTimeWide() - canonical_start;
         ++g_canonical_renders;
-        if (g_canonical_renders == 600) {
+        // Pictures of the tick image for checking on hardware: L + R + Select saves shot_1, shot_2, ...;
+        // shot_latest is refreshed every ~30 s.
+        static bool combo_was_down = false;
+        static int  shots_taken = 0;
+        SceCtrlData pad{};
+        sceCtrlPeekBufferPositive(0, &pad, 1);
+        const unsigned combo = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT;
+        const bool combo_down = (pad.buttons & combo) == combo;
+        if (combo_down && !combo_was_down) {
+            char shot[32];
+            std::snprintf(shot, sizeof shot, "shot_%d", ++shots_taken);
+            DumpTarget(Resolve(kMainTarget), shot);
+            std::fprintf(stderr, "gfx: %s: tick %d, %u commands:\n", shot, g_canonical_renders,
+                         static_cast<unsigned>(found->second->size()));
+            int index = 0;
+            for (const Command &c : *found->second) {
+                if (index < 600) DescribeCommand(c, index);
+                index++;
+            }
+            BindTarget(Resolve(kMainTarget));
+        }
+        combo_was_down = combo_down;
+        if (g_canonical_renders % 900 == 0) {
+            DumpTarget(Resolve(kMainTarget), "shot_latest");
+            BindTarget(Resolve(kMainTarget));
+        }
+        if (g_canonical_renders == -1) {
             std::fprintf(stderr, "gfx: tick %d, %u commands:\n", g_canonical_renders,
                          static_cast<unsigned>(found->second->size()));
             int index = 0;
