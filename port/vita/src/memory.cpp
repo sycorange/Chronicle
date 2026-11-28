@@ -36,11 +36,15 @@ ArenaMemory ArenaMemoryMap(std::size_t bytes, std::size_t lead) {
     std::size_t map_size = RoundUp(lead + capacity, kPage) + kPage;
     auto       *map = static_cast<unsigned char *>(aligned_alloc(kPage, map_size));
     if (map == nullptr) {
-        std::fprintf(stderr, "arena: cannot allocate %zu bytes (%zu already in arenas)\n", map_size, g_arena_bytes);
+        // newlib's printf on the Vita has no %zu.
+        std::fprintf(stderr, "arena: cannot allocate %lu bytes (%lu already in arenas)\n",
+                     static_cast<unsigned long>(map_size), static_cast<unsigned long>(g_arena_bytes));
         std::abort();
     }
     std::memset(map, 0, map_size);
     g_arena_bytes += map_size;
+    std::fprintf(stderr, "arena: %lu bytes (%lu in arenas)\n", static_cast<unsigned long>(map_size),
+                 static_cast<unsigned long>(g_arena_bytes));
     return {map, map_size, map + map_size - kPage - capacity, capacity, lead};
 }
 

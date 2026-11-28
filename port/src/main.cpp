@@ -26,6 +26,9 @@
 #ifdef __ANDROID__
 #include <android/log.h>
 #define DC_ANDROID_TRACE(message) __android_log_write(ANDROID_LOG_INFO, "Chronicle", message)
+#elif defined(__vita__)
+// The Vita has no debugger attached: the startup checkpoints go to log.txt.
+#define DC_ANDROID_TRACE(message) (std::fprintf(stderr, "trace: %s\n", message), std::fflush(stderr))
 #else
 #define DC_ANDROID_TRACE(message) ((void) 0)
 #endif
@@ -598,7 +601,9 @@ int Run(int argc, const char **argv) {
     LoadInputScript(options.input);
 
     ConfigLoad();
+    DC_ANDROID_TRACE("Run: config loaded");
     audio::SoundtrackEnsure();
+    DC_ANDROID_TRACE("Run: soundtrack ensured");
     const Config &config = ConfigGet();
 
 #ifdef DC_CONSOLE
@@ -607,6 +612,7 @@ int Run(int argc, const char **argv) {
     DisplaySetOverrides(options.width, options.height, options.headless);
 #endif
     WindowConfig window = DisplayWindowConfig(config);
+    DC_ANDROID_TRACE("Run: window config");
 #ifdef __SWITCH__
     SwitchDisplaySize(window.width, window.height);
     window.fullscreen = false;
@@ -620,9 +626,11 @@ int Run(int argc, const char **argv) {
     // Phase 1 of the Vita port draws nothing (vita/src/gfx_null.cpp); the Vita has no Vulkan.
     window.vulkan = false;
 #endif
+    DC_ANDROID_TRACE("Run: window init start");
     WindowInit(window);
     DC_ANDROID_TRACE("Run: window initialized");
     InputInit();
+    DC_ANDROID_TRACE("Run: input initialized");
 #ifdef __ANDROID__
     platform::TouchOverlaySetOpacity(config.touch_overlay_opacity / 100.0f);
 #endif
@@ -658,6 +666,7 @@ int Run(int argc, const char **argv) {
     renderer.render_scale = config.render_scale;
 #endif
     renderer.validation = renderer.validation || SettingsEnv("VULKAN_VALIDATION") != nullptr;
+    DC_ANDROID_TRACE("Run: renderer init start");
     gfx::RendererInit(WindowHandle(), renderer);
     GameLoadTraceCheckpoint("renderer_ready");
     DC_ANDROID_TRACE("Run: renderer initialized");
@@ -674,6 +683,7 @@ int Run(int argc, const char **argv) {
     audio::DefaultMixer().SetMasterGain(config.master_volume);
     AudioSetSurround(config.surround);
     AudioOutputStart(audio::DefaultMixer().Rate(), RenderAudio, nullptr);
+    DC_ANDROID_TRACE("Run: audio started");
 
 #ifdef DC_CONSOLE
     ClockSetTickRate(60.0);
@@ -700,7 +710,9 @@ int Run(int argc, const char **argv) {
     ConfigAddChangeHook(GameOptionsChanged);
     ConfigAddChangeHook(LocalizeConfigChanged);
 
+    DC_ANDROID_TRACE("Run: starting the game");
     int status = RunGame(argc, const_cast<char **>(argv));
+    DC_ANDROID_TRACE("Run: the game returned");
     GameStopPresentation();
     if (status == kExitOk && options.screenshot != nullptr) {
         status = Screenshot(options.screenshot);

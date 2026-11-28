@@ -34,8 +34,10 @@
 // ~35 MB (the PS2's 26 MB GlobalDataBuffer among them), so 240 MB keeps the total well inside the
 // ~365 MB extended-memory budget with room for stacks, SDL and the kernel's own use.
 extern "C" {
-__attribute__((used)) int          _newlib_heap_size_user = 128 * 1024 * 1024;
+__attribute__((used)) int          _newlib_heap_size_user = 290 * 1024 * 1024;
 }
+
+namespace dc::platform { void VitaAllocTraceDump(std::FILE *log); }
 
 namespace {
 
@@ -70,15 +72,17 @@ void MemoryLogger() {
     if (log == nullptr) {
         return;
     }
-    std::fprintf(log, "Chronicle on PS Vita, Phase 1 (no renderer). Newlib heap: %d MB.\n",
+    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v21: shader fix). Newlib heap: %d MB.\n",
                  _newlib_heap_size_user / (1024 * 1024));
     unsigned seconds = 0;
     while (g_running.load()) {
         LogMemory(log, seconds);
+        if (seconds % 6 == 4) dc::platform::VitaAllocTraceDump(log);
         std::this_thread::sleep_for(std::chrono::seconds(2));
         seconds += 2;
     }
     LogMemory(log, seconds);
+    dc::platform::VitaAllocTraceDump(log);
     std::fprintf(log, "exit: peak heap %.1f MB, peak arenas %.1f MB\n", g_peak_heap / 1048576.0,
                  g_peak_arenas / 1048576.0);
     std::fclose(log);
@@ -109,6 +113,10 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
     setvbuf(stderr, nullptr, _IONBF, 0);
 
     std::thread memory_logger(MemoryLogger);
+
+    // The PC port keeps up to 64 MB of decoded PNGs to skip decoding a texture twice; on the Vita that
+    // memory is worth more than the time. args.txt can turn it back on with --env DC_PNG_CACHE=1.
+    setenv("DC_PNG_CACHE", "0", 0);
 
     // The engine's paths treat "ux0:..." as relative and prefix the working directory (app0:), so
     // the game runs inside kRoot and names its folders relative to it.

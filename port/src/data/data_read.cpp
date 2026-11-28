@@ -30,6 +30,7 @@
 #include "platform/data_archive.hpp"
 #include "platform/load_work_profile.hpp"
 #include "platform/paths.hpp"
+#include "platform/vfs.hpp"
 
 namespace dc::data {
 
@@ -446,34 +447,29 @@ void DataReadIndex() {
         if (!fs::is_directory(root, error)) {
             NoData(root, "is not a directory");
         }
-        auto options = fs::directory_options::follow_directory_symlink |
-                       fs::directory_options::skip_permission_denied;
-        for (fs::recursive_directory_iterator it(root, options, error), end; !error && it != end;
-             it.increment(error)) {
-            std::error_code entry_error;
-            if (it->is_regular_file(entry_error)) {
-                std::string relative = it->path().lexically_relative(root).generic_string();
-                std::string key = dcdata::FoldPath(relative);
-                IndexedFile indexed{.path = it->path(), .logical_path = relative, .source_path = relative, .size = it->file_size(entry_error)};
-                if (!relative.starts_with("normalized/")) {
-                    data_base_index.emplace(key, indexed);
-                }
-                if (!data_index.emplace(std::move(key), std::move(indexed)).second) {
-                    NoData(root, "has duplicate case-insensitive asset names");
-                }
+        // One listing of the tree (saved after the first walk on slow hosts; vfs::ListFiles) serves
+        // both the base files and the normalized copies under normalized/.
+        const auto listed = vfs::ListFiles(root);
+        for (const vfs::ListedFile &file : listed) {
+            const std::string &relative = file.relative;
+            std::string        key = dcdata::FoldPath(relative);
+            IndexedFile indexed{.path = root / relative, .logical_path = relative, .source_path = relative, .size = file.size};
+            if (!relative.starts_with("normalized/")) {
+                data_base_index.emplace(key, indexed);
+            }
+            if (!data_index.emplace(std::move(key), std::move(indexed)).second) {
+                NoData(root, "has duplicate case-insensitive asset names");
             }
         }
-        fs::path normalized = root / "normalized";
-        if (fs::is_directory(normalized)) {
-            for (const fs::directory_entry &entry : fs::recursive_directory_iterator(normalized)) {
-                if (entry.is_regular_file()) {
-                    std::string path = entry.path().lexically_relative(normalized).generic_string();
-                    data_index[dcdata::FoldPath(path)] = IndexedFile{.path = entry.path(),
-                                                                     .logical_path = path,
-                                                                     .source_path = std::string("normalized/") + path,
-                                                                     .size = entry.file_size()};
-                }
+        for (const vfs::ListedFile &file : listed) {
+            if (!file.relative.starts_with("normalized/")) {
+                continue;
             }
+            std::string path = file.relative.substr(std::string_view("normalized/").size());
+            data_index[dcdata::FoldPath(path)] = IndexedFile{.path = root / file.relative,
+                                                             .logical_path = path,
+                                                             .source_path = file.relative,
+                                                             .size = file.size};
         }
     }
     if (error) {
