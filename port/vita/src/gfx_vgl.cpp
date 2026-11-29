@@ -18,6 +18,8 @@
 extern "C" void vglSetFramebufferStoreLoadMode(GLuint id, GLboolean store, GLboolean load);
 #include <psp2/kernel/processmgr.h>
 #include <psp2/ctrl.h>
+#include <psp2/gxm.h>
+extern "C" void vglSetupRenderTargetScenesNum(uint8_t display_size, uint8_t fbo_size); // our vitaGL build has it
 
 #include <algorithm>
 #include <array>
@@ -98,6 +100,7 @@ static void SaveAspectSetting() {
     }
 }
 static int g_volume_offset = 0;
+static int g_main_scenes = 1, g_other_scenes = 1;
 // Snapshots of the main image: copied, or reused because the main image has not changed since but
 // for draws that sample the copy (a run of sprites over the frame); and the main depth's last user.
 static unsigned long long g_snap_copied = 0, g_snap_reused = 0, g_depth_dropped = 0;
@@ -1163,6 +1166,32 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     const uint32_t main_w = (static_cast<uint32_t>(std::lround(main_h * static_cast<double>(kScreenWidth) / kScreenHeight)) + 1u) & ~1u;
     S().main_w = main_w;
     S().main_h = main_h;
+    // Scenes in flight per render target. vitaGL gives each framebuffer's GXM render target one, so
+    // every return to a target within a frame waited for the GPU to finish its last scene there:
+    // the GL thread stalled ~2 ms at each switch. The main images get many (the frame comes back to
+    // them after every effect), the other targets a few; the driver memory each costs comes from the
+    // user memory kept outside vitaGL.
+    {
+        auto rt_mem = [](uint32_t w, uint32_t h, int scenes) {
+            SceGxmRenderTargetParams params{};
+            params.width = w;
+            params.height = h;
+            params.scenesPerFrame = scenes;
+            params.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+            params.driverMemBlock = -1;
+            unsigned int size = 0;
+            sceGxmGetRenderTargetMemSize(&params, &size);
+            return size;
+        };
+        const uint32_t mh = static_cast<uint32_t>(std::lround(config.logical_height * S().render_scale));
+        const uint32_t mw = (static_cast<uint32_t>(std::lround(mh * static_cast<double>(kScreenWidth) / kScreenHeight)) + 1u) & ~1u;
+        std::fprintf(stderr, "gfx: render target driver memory at %ux%u: 1 scene %u KB, 2 %u KB, 4 %u KB, 8 %u KB\n", mw, mh,
+                     rt_mem(mw, mh, 1) / 1024, rt_mem(mw, mh, 2) / 1024, rt_mem(mw, mh, 4) / 1024, rt_mem(mw, mh, 8) / 1024);
+        g_main_scenes = rt_mem(mw, mh, 8) * 3 <= 3u * 1024 * 1024 ? 8 : 4;
+        g_other_scenes = rt_mem(mw, mh, 4) * 24 <= 4u * 1024 * 1024 ? 4 : 2;
+        std::fprintf(stderr, "gfx: scenes per frame: main images %d, other targets %d\n", g_main_scenes, g_other_scenes);
+        vglSetupRenderTargetScenesNum(1, static_cast<uint8_t>(g_main_scenes));
+    }
     glGenRenderbuffers(1, &S().main_depth);
     glBindRenderbuffer(GL_RENDERBUFFER, S().main_depth);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, main_w, main_h);
@@ -1176,6 +1205,7 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
                               main_w, main_h, TextureFormat::Rgba8, 1, true, true, false, true});
     S().textures[S().display].is_target = true;
     CreateTargetGl(S().textures[S().display]);
+    vglSetupRenderTargetScenesNum(1, static_cast<uint8_t>(g_other_scenes));
     std::fprintf(stderr, "gfx: vitaGL ready, logical %.0fx%.0f at scale %.3f\n", config.logical_width,
                  config.logical_height, FrameScale());
     g_worker_on = true;
