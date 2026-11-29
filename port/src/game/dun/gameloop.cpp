@@ -108,6 +108,10 @@ struct VitaDunScope {
 #define VITA_DUN(slot, stmt) do { stmt; } while (0)
 #endif
 
+#ifdef __vita__
+namespace gfx { bool VitaTickShown(); }
+#endif
+
 namespace dc::game {
 
 using namespace dc::input;
@@ -2280,8 +2284,10 @@ void DunMainDraw() {
         NowDngMap->DrawAtraBoll(atra_pos);
     }
 
-#ifndef __vita__
-    Draw_MainUnitShadow(); // the Vita doesn't draw stencil shadows yet: skip building them
+#ifdef __vita__
+    if (gfx::VitaTickShown()) VITA_DUN(4, Draw_MainUnitShadow()); // no picture this tick: no shadow volumes
+#else
+    Draw_MainUnitShadow();
 #endif
 
     if (BtActStatus.player_visible != 0 && EdEventInfo.player_draw != 0) {

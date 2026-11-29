@@ -89,6 +89,10 @@
 #include "weaponlevelup.hpp"
 #include "wind.hpp"
 
+#ifdef __vita__
+namespace gfx { bool VitaTickShown(); }
+#endif
+
 namespace dc::game {
 
 using namespace dc::dialog;
@@ -2384,10 +2388,9 @@ void EditMainDraw() {
         }
 
         EdDrawOffMap = EdEventInfo.suppress_background;
-#ifdef __vita__
-        EdDrawOffMapShadow = 1; // stencil shadows aren't drawn on the Vita yet: skip building them
-#else
         EdDrawOffMapShadow = EdEventInfo.suppress_shadows;
+#ifdef __vita__
+        if (!gfx::VitaTickShown()) EdDrawOffMapShadow = 1; // no picture this tick: no shadow volumes
 #endif
 
         if (EdDrawOffMap == 0) {

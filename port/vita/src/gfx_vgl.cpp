@@ -53,6 +53,14 @@ static unsigned long long g_tick_wall_us = 0, g_last_begin_us = 0;
 static unsigned long long g_prof_slots[8] = {};
 static unsigned long long g_sub_us[8] = {}, g_d2_verts = 0;
 static GLuint g_cur_program = 0;
+static GLenum g_front_face = GL_CW;
+// Shadow volumes push their depth back by this many units, so a volume's end lying on the ground
+// fails the depth test against it; L + R + Left cycles it (testing).
+static const float kVolumeOffsets[] = {0.0f, 0.0f, 0.0f, 0.0f};
+// How shadow volumes pick their faces (L + R + Left cycles, testing): 0 GL culling, 1 culling done by
+// two-sided stencil ops, 2 the same with the sides swapped.
+static int g_volume_mode = 0; // GL culling, as the game asks
+static int g_volume_offset = 0;
 static unsigned long long g_batched_draws = 0, g_batch_flushes = 0;
 static unsigned long long g_draws_discard = 0, g_draws_plain = 0;
 
@@ -75,6 +83,7 @@ static std::atomic<uint32_t>             g_frame_ema_us{16000};
 static std::atomic<uint32_t>             g_frame_render_us{0};
 static int                               g_ticks_since_render = 0;
 static int                               g_cadence = 1;
+static bool                              g_tick_shown = true; // decided when the tick's recording begins
 static void NoteFramePresented() {
     const uint64_t start = g_frame_start_us.exchange(0);
     if (start == 0) return;
@@ -171,6 +180,7 @@ extern "C" void VitaProfAdd(int slot, unsigned long long us) {
 
 // vitaGL built with LOG_ERRORS sends its messages here (see vita.cmake DC_VITA_VITAGL).
 extern "C" void chronicle_vgl_log(const char *format, ...) {
+    if (std::strstr(format, "Circular pool overrun") != nullptr) return; // routine, and each line was a flush
     static int lines = 0;
     if (lines++ > 3000) return;
     std::fputs("vitagl: ", stderr);
@@ -655,6 +665,8 @@ void DrawTexturedQuad(float dx, float dy, float dw, float dh, float sx, float sy
     glDisable(GL_ALPHA_TEST);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
     glDepthMask(GL_FALSE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glEnable(GL_TEXTURE_2D);
@@ -828,6 +840,37 @@ void ApplyState(const DrawState &state) {
     }
     GLboolean all = state.color_write_mask ? GL_TRUE : GL_FALSE;
     glColorMask(all, all, all, all);
+    // Faces: the game's front faces are counter-clockwise on a y-down target; our targets hold the
+    // same image drawn y up, so GL sees them clockwise.
+    const bool volume = state.stencil_test && state.color_write_mask == 0 && state.cull != CullMode::None && g_volume_mode != 0;
+    if (state.cull == CullMode::None || volume) {
+        glDisable(GL_CULL_FACE);
+    } else {
+        glEnable(GL_CULL_FACE);
+        glFrontFace(g_front_face);
+        glCullFace(state.cull == CullMode::Front ? GL_FRONT : GL_BACK);
+    }
+    if (state.stencil_test) {
+        static constexpr GLenum kCompare[] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
+        static constexpr GLenum kOp[] = {GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP};
+        glEnable(GL_STENCIL_TEST);
+        glFrontFace(g_front_face);
+        StencilFace front = state.stencil_front, back = state.stencil_back;
+        if (volume) {
+            // The faces culling would drop keep the stencil as it is instead.
+            StencilFace keep = front;
+            keep.fail = keep.pass = keep.depth_fail = StencilOp::Keep;
+            const bool drop_front = (state.cull == CullMode::Front) != (g_volume_mode == 2);
+            (drop_front ? front : back) = keep;
+        }
+        for (const auto &[face, f] : {std::pair{GL_FRONT, front}, std::pair{GL_BACK, back}}) {
+            glStencilFuncSeparate(face, kCompare[static_cast<int>(f.compare)], f.reference, f.compare_mask);
+            glStencilOpSeparate(face, kOp[static_cast<int>(f.fail)], kOp[static_cast<int>(f.depth_fail)], kOp[static_cast<int>(f.pass)]);
+            glStencilMaskSeparate(face, f.write_mask);
+        }
+    } else {
+        glDisable(GL_STENCIL_TEST);
+    }
 }
 
 // One vertex into the scratch arrays: logical space to screen pixels, GS colours to GL ones.
@@ -1342,12 +1385,6 @@ void Flush2D() {
 
 void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const TextureBinding &binding,
                 const DrawState &state) {
-    // Stencil isn't done yet. The stencil draws are the shadow volumes and the shadow quad, which
-    // darkens only where the stencil counted a shadow; drawn without the test it darkens the whole frame.
-    if (state.stencil_test) {
-        S().skipped_other++;
-        return;
-    }
     if (!S().ready || vertices.empty()) {
         S().skipped_other++;
         return;
@@ -1561,6 +1598,7 @@ void main(float3 position, float3 normal, float2 texcoord, float4 color,
     normal = N;
 #endif
     gl_Position = m0 * position.x + m1 * position.y + m2 * position.z + m3;
+    gl_Position.z += params3.w * gl_Position.w; // shadow volumes: pushed back past the ground they end on
     float4 c = unlit;
     if (params.x > 0.5) {
         float3 n = n0.xyz * normal.x + n1.xyz * normal.y + n2.xyz * normal.z;
@@ -1745,7 +1783,8 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
     glUniform4fv(p.params2, 1, params2);
     {
         float params3[4] = {(mc.flags & kMeshClip0) ? 1.0f : 0.0f, (mc.flags & kMeshClip1) ? 1.0f : 0.0f,
-                            p0 != nullptr && (p0->flags & kProg0Scissor) != 0 ? 1.0f : 0.0f, 0};
+                            p0 != nullptr && (p0->flags & kProg0Scissor) != 0 ? 1.0f : 0.0f,
+                            state.stencil_test && state.color_write_mask == 0 ? kVolumeOffsets[g_volume_offset] : 0.0f};
         if (params3[2] > 0.5f)
             for (int i = 0; i < 4; i++) glUniform4fv(p.s[i], 1, p0->clip_or_view + i * 4);
         glUniform4fv(p.params3, 1, params3);
@@ -1908,10 +1947,6 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
     if (!S().ready || count == 0 || !BindCurrentTarget()) {
         return;
     }
-    if (state.stencil_test) { // shadow volumes: see ExecDraw2D
-        S().skipped_other++;
-        return;
-    }
     const bool skinned = p0 != nullptr && (p0->flags & kProg0Skinned) != 0;
     if (skinned && !MeshProgramReady(true)) {
         S().skinned_skipped++;
@@ -1946,7 +1981,8 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
         for (uint32_t i = first; ok && i < first + count; i++) ok = indices[i] < limit;
         S().prof_mesh_cpu_us += ProfNow() - chk;
         if (ok) {
-            DrawMeshGpu(vertices, limit, 0, projection, mc, p0, state.prog0_face, textured, state, skinned, 0, 0,
+            // count indices (not the vertex count: that dropped part of every one-off mesh, v54-v85).
+            DrawMeshGpu(vertices, count, 0, projection, mc, p0, state.prog0_face, textured, state, skinned, 0, 0,
                         indices + first);
             if (p0 != nullptr) S().prog0_draws++; else S().mesh_draws++;
             return;
@@ -2110,6 +2146,7 @@ float LogicalHeight() { return S().config.logical_height; }
 LogicalRect LogicalFrame() { return {0.0f, 0.0f, S().config.logical_width, S().config.logical_height}; }
 LogicalRect LogicalFrame(TextureHandle) { return LogicalFrame(); }
 
+bool          VitaTickShown() { return !g_worker_on || g_tick_shown; }
 void          SetRenderTarget(TextureHandle target) { g_api_target = target; }
 TextureHandle CurrentRenderTarget() { return g_api_target; }
 
@@ -2164,7 +2201,24 @@ void ExecClear(bool clear_color, const uint8_t color[4], bool clear_depth, float
     }
     glDisable(GL_SCISSOR_TEST);
 }
-void ClearStencil(uint8_t, const LogicalRect *) {}
+void ExecClearStencil(uint8_t value, const LogicalRect *rect) {
+    if (!S().ready) return;
+    OpenFrameIfNeeded();
+    if (!BindCurrentTarget()) return;
+    KeepDepthNow();
+    if (rect != nullptr && std::isfinite(rect->w) && std::isfinite(rect->h)) {
+        const float sx = S().target_sx, sy = S().target_sy;
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(static_cast<int>(rect->x * sx), static_cast<int>(rect->y * sy), static_cast<int>(std::ceil(rect->w * sx)),
+                  static_cast<int>(std::ceil(rect->h * sy)));
+    } else {
+        glDisable(GL_SCISSOR_TEST);
+    }
+    glStencilMask(0xFF);
+    glClearStencil(value);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+}
 bool ExecBlit(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect, Filter filter) {
     if (!S().ready) {
         return false;
@@ -2215,7 +2269,8 @@ struct Command {
     std::vector<Vertex2D>      vertices;
     TextureBinding             binding{};
     DrawState                  state{};
-    bool                       clear_color = false, clear_depth = false, has_rect = false;
+    bool                       clear_color = false, clear_depth = false, has_rect = false, clear_stencil = false;
+    uint8_t                    stencil = 0;
     uint8_t                    color[4] = {};
     float                      depth = 0.0f;
     LogicalRect                rect{};
@@ -2326,7 +2381,8 @@ void RunOne(const Command &c) {
         switch (c.kind) {
             case Command::Kind::Draw: ExecDraw2D(c.primitive, c.vertices, c.binding, c.state); break;
             case Command::Kind::Clear:
-                ExecClear(c.clear_color, c.color, c.clear_depth, c.depth, c.has_rect ? &c.rect : nullptr);
+                if (c.clear_stencil) ExecClearStencil(c.stencil, c.has_rect ? &c.rect : nullptr);
+                else ExecClear(c.clear_color, c.color, c.clear_depth, c.depth, c.has_rect ? &c.rect : nullptr);
                 break;
             case Command::Kind::Blit: ExecBlit(c.src, c.src_rect, c.dst, c.dst_rect, c.filter); break;
             case Command::Kind::Snapshot: ExecSnapshot(c.dst); break;
@@ -2419,6 +2475,22 @@ void Clear(bool clear_color, const uint8_t color[4], bool clear_depth, float dep
     GlLock lock(g_gl_mutex);
     S().target = g_api_target;
     ExecClear(clear_color, color, clear_depth, depth, rect);
+}
+
+void ClearStencil(uint8_t value, const LogicalRect *rect) {
+    if (g_recording) {
+        Command &c = g_recording->emplace_back(Command{Command::Kind::Clear});
+        c.target = g_api_target;
+        c.clear_stencil = true;
+        c.stencil = value;
+        c.has_rect = rect != nullptr;
+        if (rect) c.rect = *rect;
+        return;
+    }
+    GlDrain();
+    GlLock lock(g_gl_mutex);
+    S().target = g_api_target;
+    ExecClearStencil(value, rect);
 }
 
 bool BlitTexture(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect, Filter filter) {
@@ -2554,6 +2626,14 @@ void BeginRecording(RecordingKind kind) {
     }
     S().recording = true;
     g_api_target = kMainTarget;
+    if (kind == RecordingKind::Game && g_worker_on) {
+        // Whether this tick's picture will be drawn, decided now so the game can leave out work only a
+        // drawn picture needs (shadow volumes): due by the pacing, and the GL thread free.
+        const double ticks = g_frame_ema_us.load() / 16667.0;
+        if (ticks > g_cadence + 0.30) g_cadence = std::min(4, g_cadence + 1);
+        else if (g_cadence > 1 && ticks < g_cadence - 1 - 0.10) g_cadence--;
+        g_tick_shown = g_ticks_since_render + 1 >= g_cadence && g_canonical_inflight.load() == 0;
+    }
     g_recording = std::make_shared<Commands>();
 }
 
@@ -2599,12 +2679,8 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         // Skip this tick's picture while the GL thread is still on the last one (or, without the
         // thread, when the tick came in late).
         if (g_worker_on) {
-            // Ticks per picture from the smoothed picture time, changed only past a margin so it doesn't flicker.
-            const double ticks = g_frame_ema_us.load() / 16667.0;
-            if (ticks > g_cadence + 0.30) g_cadence = std::min(4, g_cadence + 1);
-            else if (g_cadence > 1 && ticks < g_cadence - 1 - 0.10) g_cadence--;
             g_ticks_since_render++;
-            g_skipping_tick = g_ticks_since_render < g_cadence || g_canonical_inflight.load() > 0;
+            g_skipping_tick = !g_tick_shown || g_canonical_inflight.load() > 0;
             if (!g_skipping_tick) g_ticks_since_render = 0;
         } else {
             g_skipping_tick = g_vita_tick_late && !g_skipped_last;
@@ -2652,6 +2728,15 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 BindTarget(Resolve(kMainTarget));
             }
             combo_was_down = combo_down;
+            static bool winding_was_down = false;
+            const unsigned winding = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_LEFT;
+            const bool winding_down = (pad.buttons & winding) == winding;
+            if (winding_down && !winding_was_down) {
+                g_volume_mode = (g_volume_mode + 1) % 3;
+                static const char *const kModes[] = {"C: GL culling", "A: stencil sides", "B: stencil sides swapped"};
+                std::fprintf(stderr, "gfx: shadow volumes now %s (tick %d)\n", kModes[g_volume_mode], g_canonical_renders);
+            }
+            winding_was_down = winding_down;
             if (false && g_canonical_renders % 900 == 0) { // was a hitch every ~30 s: L + R + Select instead
                 DumpTarget(Resolve(kMainTarget), "shot_latest");
                 BindTarget(Resolve(kMainTarget));
