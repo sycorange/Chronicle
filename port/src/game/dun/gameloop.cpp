@@ -109,7 +109,7 @@ struct VitaDunScope {
 #endif
 
 #ifdef __vita__
-namespace gfx { bool VitaTickShown(); }
+namespace gfx { bool VitaTickShown(); int VitaShadowBudget(); }
 #endif
 
 namespace dc::game {
@@ -2285,7 +2285,8 @@ void DunMainDraw() {
     }
 
 #ifdef __vita__
-    if (gfx::VitaTickShown()) VITA_DUN(10, Draw_MainUnitShadow()); // no picture this tick: no shadow volumes
+    // No picture this tick, or the shadow budget spent (the game falling behind): no shadow volumes.
+    if (gfx::VitaTickShown() && gfx::VitaShadowBudget() >= 0) VITA_DUN(10, Draw_MainUnitShadow());
 #else
     Draw_MainUnitShadow();
 #endif

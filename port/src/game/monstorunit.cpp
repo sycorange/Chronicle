@@ -939,7 +939,7 @@ void CMonstorUnit::DrawShadowMonstor() {
     }
     std::sort(casters, casters + caster_count,
               [&](int a, int b) { return monster[a].player_distance < monster[b].player_distance; });
-    caster_count = std::min(caster_count, kVitaShadowCasters);
+    caster_count = std::min(caster_count, std::max(0, kVitaShadowCasters));
     for (int k = 0; k < caster_count; k++) {
         const int      i = casters[k];
         const MONSTOR &mon = monster[i];

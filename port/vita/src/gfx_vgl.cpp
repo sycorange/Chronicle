@@ -3380,7 +3380,7 @@ void BeginRecording(RecordingKind kind) {
         last_tick_begin = now;
         if (g_shadow_hold > 0) {
             g_shadow_hold--;
-        } else if (g_late_ema > 17500.0 && g_shadow_budget > 0) {
+        } else if (g_late_ema > 17500.0 && g_shadow_budget > -1) { // -1: not even the player's
             g_shadow_budget--;
             g_shadow_hold = 90;
         } else if (g_late_ema < 16900.0 && g_shadow_budget < 4) {
