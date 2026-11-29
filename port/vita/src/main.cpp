@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -77,7 +78,7 @@ void MemoryLogger() {
     if (log == nullptr) {
         return;
     }
-    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v67: hitch logging). Newlib heap: %d MB.\n",
+    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v68: quieter logging, no periodic screenshots). Newlib heap: %d MB.\n",
                  _newlib_heap_size_user / (1024 * 1024));
     unsigned seconds = 0;
     while (g_running.load()) {
@@ -114,8 +115,18 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
     std::string log_path = std::string(kRoot) + "/log.txt";
     std::freopen(log_path.c_str(), "w", stdout);
     std::freopen(log_path.c_str(), "a", stderr);
-    setvbuf(stdout, nullptr, _IOLBF, 0);
-    setvbuf(stderr, nullptr, _IONBF, 0);
+    // Buffered, and written out by a thread twice a second: every unbuffered line was its own write
+    // to the memory card, and a burst of them (the profile report) held up a frame.
+    static char out_buffer[32 * 1024], err_buffer[64 * 1024];
+    setvbuf(stdout, out_buffer, _IOFBF, sizeof out_buffer);
+    setvbuf(stderr, err_buffer, _IOFBF, sizeof err_buffer);
+    std::thread([] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            std::fflush(stdout);
+            std::fflush(stderr);
+        }
+    }).detach();
 
     std::thread memory_logger(MemoryLogger);
 

@@ -364,7 +364,7 @@ class GameDrawTrace {
 public:
     GameDrawTrace() {
         static const bool enabled = [] {
-#ifdef __vita__
+#if 0
             return true;
 #else
             const char *setting = std::getenv("DC_PERF_GAME_PHASES");

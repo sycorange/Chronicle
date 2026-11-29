@@ -2558,7 +2558,7 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 BindTarget(Resolve(kMainTarget));
             }
             combo_was_down = combo_down;
-            if (g_canonical_renders % 900 == 0) {
+            if (false && g_canonical_renders % 900 == 0) { // was a hitch every ~30 s: L + R + Select instead
                 DumpTarget(Resolve(kMainTarget), "shot_latest");
                 BindTarget(Resolve(kMainTarget));
             }
