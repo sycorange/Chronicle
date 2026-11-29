@@ -1064,6 +1064,8 @@ TextureHandle NamedRenderTarget(std::string_view name, uint32_t logical_width, u
     }
     TextureHandle handle = CreateRenderTarget(logical_width, logical_height, has_alpha, share_main_depth, frame_target);
     S().named.emplace(std::string(name), handle);
+    std::fprintf(stderr, "gfx: target \"%.*s\" %ux%u (%u named)\n", static_cast<int>(name.size()), name.data(), logical_width,
+                 logical_height, static_cast<unsigned>(S().named.size()));
     return handle;
 }
 

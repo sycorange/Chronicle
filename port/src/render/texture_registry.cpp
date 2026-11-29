@@ -742,6 +742,27 @@ void PortReleaseKey(unsigned key) {
     if (entry->owns_texture && entry->texture != gfx::kNullTexture && RendererUp()) {
         gfx::DestroyTexture(entry->texture);
     }
+#ifdef __vita__
+    // A named target goes with the last entry naming it: each area registers its frame targets
+    // again, often under new names, and the Vita hasn't the memory to keep every area's.
+    if (!entry->target.empty() && RendererUp()) {
+        const std::string name = entry->target;
+        bool still_named = false;
+        for (const Entry &other : Reg().entries) {
+            if (&other != entry && other.kind != EntryKind::Free && other.target == name) {
+                still_named = true;
+                break;
+            }
+        }
+        if (!still_named) {
+            const gfx::TextureHandle target = gfx::FindNamedRenderTarget(name);
+            if (target != gfx::kNullTexture) {
+                std::fprintf(stderr, "gfx: released target \"%s\"\n", name.c_str());
+                gfx::DestroyTexture(target);
+            }
+        }
+    }
+#endif
     *entry = Entry{};
 }
 
