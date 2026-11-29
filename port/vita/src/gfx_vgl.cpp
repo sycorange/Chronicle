@@ -60,6 +60,24 @@ static const float kVolumeOffsets[] = {0.0f, 0.0f, 0.0f, 0.0f};
 // How shadow volumes pick their faces (L + R + Left cycles, testing): 0 GL culling, 1 culling done by
 // two-sided stencil ops, 2 the same with the sides swapped.
 static int g_volume_mode = 0; // GL culling, as the game asks
+// Shadows on or off: L + R + Left switches, and the choice is kept in ux0:data/chronicle/shadows.txt.
+static std::atomic<bool> g_shadows_on{true};
+static const char *const kShadowsFile = "ux0:data/chronicle/shadows.txt";
+static void LoadShadowsSetting() {
+    if (std::FILE *file = std::fopen(kShadowsFile, "r")) {
+        char text[8] = {};
+        std::fgets(text, sizeof text, file);
+        std::fclose(file);
+        g_shadows_on = text[0] != '0';
+    }
+    std::fprintf(stderr, "gfx: shadows %s (L + R + Left switches them)\n", g_shadows_on ? "on" : "off");
+}
+static void SaveShadowsSetting() {
+    if (std::FILE *file = std::fopen(kShadowsFile, "w")) {
+        std::fputs(g_shadows_on ? "1\n" : "0\n", file);
+        std::fclose(file);
+    }
+}
 static int g_volume_offset = 0;
 static unsigned long long g_batched_draws = 0, g_batch_flushes = 0;
 static unsigned long long g_draws_discard = 0, g_draws_plain = 0;
@@ -992,6 +1010,7 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     std::fprintf(stderr, "gfx: vitaGL ready, logical %.0fx%.0f at scale %.3f\n", config.logical_width,
                  config.logical_height, FrameScale());
     g_worker_on = true;
+    LoadShadowsSetting();
 }
 
 RendererFeatures ActiveRendererFeatures() { return {0, true, true, true, true, false, false}; }
@@ -2146,7 +2165,8 @@ float LogicalHeight() { return S().config.logical_height; }
 LogicalRect LogicalFrame() { return {0.0f, 0.0f, S().config.logical_width, S().config.logical_height}; }
 LogicalRect LogicalFrame(TextureHandle) { return LogicalFrame(); }
 
-bool          VitaTickShown() { return !g_worker_on || g_tick_shown; }
+// Whether this tick needs its shadow volumes: shadows on, and its picture drawn.
+bool          VitaTickShown() { return g_shadows_on && (!g_worker_on || g_tick_shown); }
 void          SetRenderTarget(TextureHandle target) { g_api_target = target; }
 TextureHandle CurrentRenderTarget() { return g_api_target; }
 
@@ -2732,9 +2752,9 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
             const unsigned winding = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_LEFT;
             const bool winding_down = (pad.buttons & winding) == winding;
             if (winding_down && !winding_was_down) {
-                g_volume_mode = (g_volume_mode + 1) % 3;
-                static const char *const kModes[] = {"C: GL culling", "A: stencil sides", "B: stencil sides swapped"};
-                std::fprintf(stderr, "gfx: shadow volumes now %s (tick %d)\n", kModes[g_volume_mode], g_canonical_renders);
+                g_shadows_on = !g_shadows_on;
+                SaveShadowsSetting();
+                std::fprintf(stderr, "gfx: shadows now %s (tick %d)\n", g_shadows_on ? "on" : "off", g_canonical_renders);
             }
             winding_was_down = winding_down;
             if (false && g_canonical_renders % 900 == 0) { // was a hitch every ~30 s: L + R + Select instead
