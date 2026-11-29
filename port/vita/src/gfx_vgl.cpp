@@ -1793,6 +1793,27 @@ void ExecDraw2DCore(Primitive primitive, std::span<const Vertex2D> vertices, con
         g_batch2d.v_scale = v_scale;
     }
 }
+// The sides the current anchor gives a draw: where the centre of its bounds lies (Kazarov's AnchoredSide).
+detail::UiSide AnchoredSide(std::span<const Vertex2D> vertices) {
+    const UiAnchor &anchor = S().anchor;
+    float low_x = INFINITY, low_y = INFINITY, high_x = -INFINITY, high_y = -INFINITY;
+    for (const Vertex2D &vertex : vertices) {
+        low_x = std::min(low_x, vertex.x);
+        low_y = std::min(low_y, vertex.y);
+        high_x = std::max(high_x, vertex.x);
+        high_y = std::max(high_y, vertex.y);
+    }
+    const float x = (low_x + high_x) * 0.5f, y = (low_y + high_y) * 0.5f;
+    detail::UiSide side;
+    side.x = x < anchor.left_until ? -1 : x >= anchor.right_from ? 1 : 0;
+    side.y = y < anchor.top_until ? -1 : y >= anchor.bottom_from ? 1 : 0;
+    side.scissor = (side.x != 0 || side.y != 0) && anchor.scissor;
+    side.max_aspect = anchor.max_aspect;
+    return side;
+}
+// The anchored sides of the 2D draw being run (RunOne, Draw2D).
+detail::UiSide g_exec_side{};
+
 // --- Wide: 2D that reaches the frame's sides goes on to the picture's edge (Kazarov's draw.cpp) -------
 namespace {
 
@@ -1850,6 +1871,32 @@ unsigned long long g_wide_stretched = 0, g_wide_flanked = 0;
 
 void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const TextureBinding &binding,
                 const DrawState &state) {
+    // A HUD piece anchored to a side (UiAnchor) moves out to that side of the wide picture, as far as
+    // its anchor's widest aspect allows, and is not stretched or flanked.
+    if (g_exec_side.x != 0 && S().ready && g_wide && S().target == kMainTarget) {
+        VglTexture *target = Resolve(kMainTarget);
+        if (target != nullptr && target->wide) {
+            const Place place = PlaceOf(*target);
+            const float width = S().config.logical_width;
+            float       vis_x = -place.ox / place.sx, vis_w = RegionW(target->info, true) / place.sx;
+            if (g_exec_side.max_aspect > 0.0f && S().config.display_aspect > 0.0f) {
+                const float widest = width * g_exec_side.max_aspect / S().config.display_aspect;
+                if (vis_w > widest) {
+                    vis_x += (vis_w - widest) * 0.5f;
+                    vis_w = widest;
+                }
+            }
+            float dx = g_exec_side.x < 0 ? vis_x : vis_x + vis_w - width;
+            dx = std::round(dx * place.sx) / place.sx;
+            static thread_local std::vector<Vertex2D> moved;
+            moved.assign(vertices.begin(), vertices.end());
+            for (Vertex2D &v : moved) v.x += dx;
+            DrawState moved_state = state;
+            if (g_exec_side.scissor && moved_state.scissor) moved_state.scissor_rect.x += dx;
+            ExecDraw2DCore(primitive, moved, binding, moved_state);
+            return;
+        }
+    }
     const bool quads = primitive == Primitive::Quads || (primitive == Primitive::TriangleStrip && vertices.size() == 4);
     VglTexture *target = (S().ready && g_wide && quads && vertices.size() >= 4) ? Resolve(S().target) : nullptr;
     if (target == nullptr || !target->wide) {
@@ -2759,6 +2806,7 @@ struct Command {
     std::shared_ptr<MeshConstants>  mc;
     std::shared_ptr<Prog0Constants> p0;
     std::shared_ptr<Prog0Palette>   palette;
+    detail::UiSide             side{}; // a HUD piece's anchored sides (SetUiAnchor), for Wide
 };
 
 using Commands = std::vector<Command>;
@@ -2893,7 +2941,11 @@ void RunOne(const Command &c) {
         S().target = c.target;
         const uint64_t kind_t0 = sceKernelGetProcessTimeWide();
         switch (c.kind) {
-            case Command::Kind::Draw: ExecDraw2D(c.primitive, c.vertices, c.binding, c.state); break;
+            case Command::Kind::Draw:
+                g_exec_side = c.side;
+                ExecDraw2D(c.primitive, c.vertices, c.binding, c.state);
+                g_exec_side = {};
+                break;
             case Command::Kind::Clear:
                 if (c.clear_stencil) ExecClearStencil(c.stencil, c.has_rect ? &c.rect : nullptr);
                 else ExecClear(c.clear_color, c.color, c.clear_depth, c.depth, c.has_rect ? &c.rect : nullptr);
@@ -3095,12 +3147,15 @@ void Draw2D(Primitive primitive, std::span<const Vertex2D> vertices, const Textu
         c.vertices.assign(vertices.begin(), vertices.end());
         c.binding = binding;
         c.state = state;
+        c.side = AnchoredSide(vertices);
         return;
     }
     GlDrain();
     GlLock lock(g_gl_mutex);
     S().target = g_api_target;
+    g_exec_side = AnchoredSide(vertices);
     ExecDraw2D(primitive, vertices, binding, state);
+    g_exec_side = {};
 }
 
 void Clear(bool clear_color, const uint8_t color[4], bool clear_depth, float depth, const LogicalRect *rect,
