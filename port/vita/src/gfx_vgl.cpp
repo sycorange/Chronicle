@@ -129,6 +129,10 @@ static std::atomic<uint32_t>             g_frame_render_us{0};
 static int                               g_ticks_since_render = 0;
 static int                               g_cadence = 1;
 static bool                              g_tick_shown = true; // decided when the tick's recording begins
+// How long a game tick's recording takes (logic and drawing calls), smoothed: a tick may be shown
+// while the GL thread is still on the last picture if that will be done by the time this one is.
+static uint64_t                          g_rec_begin_us = 0;
+static double                            g_rec_ema_us = 10000.0;
 static void NoteFramePresented() {
     const uint64_t start = g_frame_start_us.exchange(0);
     if (start == 0) return;
@@ -3187,7 +3191,17 @@ void BeginRecording(RecordingKind kind) {
         const double ticks = g_frame_ema_us.load() / 16667.0;
         if (ticks > g_cadence + 0.30) g_cadence = std::min(4, g_cadence + 1);
         else if (g_cadence > 1 && ticks < g_cadence - 1 - 0.10) g_cadence--;
-        g_tick_shown = g_ticks_since_render + 1 >= g_cadence && g_canonical_inflight.load() == 0;
+        // The GL thread may still be on the last picture: this one queues behind it if it will be
+        // done by the time this tick's recording ends, so drawing and logic overlap.
+        const uint64_t now = sceKernelGetProcessTimeWide();
+        const int      inflight = g_canonical_inflight.load();
+        bool           gl_free = inflight == 0;
+        if (inflight == 1) {
+            const uint64_t started = g_frame_start_us.load();
+            gl_free = started != 0 && started + g_frame_ema_us.load() <= now + static_cast<uint64_t>(g_rec_ema_us) + 2000;
+        }
+        g_tick_shown = g_ticks_since_render + 1 >= g_cadence && gl_free;
+        g_rec_begin_us = now;
     }
     g_recording = std::make_shared<Commands>();
 }
@@ -3195,6 +3209,11 @@ void BeginRecording(RecordingKind kind) {
 DisplayListRef EndRecording() {
     TraceFirst("EndRecording", g_trace_end_recording);
     S().recording = false;
+    if (g_rec_begin_us != 0) {
+        const double took = static_cast<double>(sceKernelGetProcessTimeWide() - g_rec_begin_us);
+        if (took < 100000) g_rec_ema_us += (took - g_rec_ema_us) * 0.05;
+        g_rec_begin_us = 0;
+    }
     if (S().prof_record_start != 0) {
         S().prof_record_us += sceKernelGetProcessTimeWide() - S().prof_record_start;
         S().prof_commands += g_recording ? g_recording->size() : 0;
@@ -3235,7 +3254,7 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         // thread, when the tick came in late).
         if (g_worker_on) {
             g_ticks_since_render++;
-            g_skipping_tick = !g_tick_shown || g_canonical_inflight.load() > 0;
+            g_skipping_tick = !g_tick_shown || g_canonical_inflight.load() > 1;
             if (!g_skipping_tick) g_ticks_since_render = 0;
         } else {
             g_skipping_tick = g_vita_tick_late && !g_skipped_last;
