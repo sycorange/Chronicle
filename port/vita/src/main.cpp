@@ -14,6 +14,7 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
+#include <psp2/touch.h>
 
 #include <malloc.h>
 #include <sys/stat.h>
@@ -29,6 +30,26 @@
 #include <vector>
 
 #include "vita_memory.hpp"
+
+// The rear touchpad stands in for the buttons the Vita lacks: its top left is L2 (the camera behind
+// the player, in a dungeon), its top right R2 (the first-person look). Only the top half counts, so
+// holding the Vita presses nothing. Read with the pad, each pad read.
+extern "C" unsigned VitaRearTouchButtons() {
+    static bool started = false;
+    if (!started) {
+        sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
+        started = true;
+    }
+    SceTouchData touch{};
+    if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &touch, 1) < 1) return 0;
+    unsigned buttons = 0;
+    for (unsigned i = 0; i < touch.reportNum && i < SCE_TOUCH_MAX_REPORT; i++) {
+        const int x = touch.report[i].x, y = touch.report[i].y; // the back panel: x 0-1919, y about 108-889
+        if (y >= 500) continue;
+        buttons |= x < 960 ? 0x0001u /* L2 */ : 0x0002u /* R2 */;
+    }
+    return buttons;
+}
 
 // The newlib heap VitaSDK gives the program. The default is small; the game's arenas, the data
 // archive index and the decoded assets all come from here. The executable's own globals take another
@@ -78,7 +99,7 @@ void MemoryLogger() {
     if (log == nullptr) {
         return;
     }
-    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v103: performance mode). Newlib heap: %d MB.\n",
+    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v104: rear touch L2 R2). Newlib heap: %d MB.\n",
                  _newlib_heap_size_user / (1024 * 1024));
     unsigned seconds = 0;
     while (g_running.load()) {
