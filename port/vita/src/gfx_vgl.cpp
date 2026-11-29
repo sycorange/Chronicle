@@ -147,6 +147,12 @@ static thread_local float                t_dyn = 1.0f;
 static double                            g_tail_ema_us = 0.0;
 static int                               g_dyn_hold = 0;
 static constexpr float                   kDynMin = 0.70f;
+// Off for now: the GPU's tail swung from under 1 ms to 15 ms at the same scale, so it did not steer it.
+static constexpr bool                    kDynEnabled = false;
+// Even pacing: each picture stays on screen for the cadence's number of vertical blanks (vitaGL's
+// swap interval), so pictures every 2 ticks come out every 33 ms instead of whenever they finish.
+static int                               g_cadence_low = 0;
+static int                               g_swap_interval = 1;
 static void NoteFramePresented() {
     const uint64_t start = g_frame_start_us.exchange(0);
     if (start == 0) return;
@@ -160,7 +166,8 @@ static void NoteFramePresented() {
     // The GPU's tail: the time from the end of issuing to the picture's present.
     const double tail = std::max(0.0, took - static_cast<double>(g_frame_render_us.load()));
     g_tail_ema_us += (tail - g_tail_ema_us) * 0.1;
-    if (g_dyn_hold > 0) {
+    if (!kDynEnabled) {
+    } else if (g_dyn_hold > 0) {
         g_dyn_hold--;
     } else {
         float dyn = g_dyn_wanted.load();
@@ -3249,8 +3256,23 @@ void BeginRecording(RecordingKind kind) {
         // Whether this tick's picture will be drawn, decided now so the game can leave out work only a
         // drawn picture needs (shadow volumes): due by the pacing, and the GL thread free.
         const double ticks = g_frame_ema_us.load() / 16667.0;
-        if (ticks > g_cadence + 0.30) g_cadence = std::min(4, g_cadence + 1);
-        else if (g_cadence > 1 && ticks < g_cadence - 1 - 0.10) g_cadence--;
+        // Up as soon as pictures take longer than the cadence allows (from 60 at once, from 30 with
+        // some slack); down only after two seconds of clear headroom, so it does not flicker between.
+        if (ticks > g_cadence + (g_cadence == 1 ? 0.0 : 0.30)) {
+            g_cadence = std::min(3, g_cadence + 1);
+            g_cadence_low = 0;
+        } else if (g_cadence > 1 && ticks < g_cadence - 1 - 0.15) {
+            if (++g_cadence_low >= 120) {
+                g_cadence--;
+                g_cadence_low = 0;
+            }
+        } else {
+            g_cadence_low = 0;
+        }
+        if (g_cadence != g_swap_interval) {
+            g_swap_interval = g_cadence;
+            eglSwapInterval(nullptr, g_swap_interval);
+        }
         // The GL thread may still be on the last picture: this one queues behind it if it will be
         // done by the time this tick's recording ends, so drawing and logic overlap.
         const uint64_t now = sceKernelGetProcessTimeWide();
