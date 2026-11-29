@@ -137,6 +137,16 @@ static uint64_t                          g_rec_begin_us = 0;
 static double                            g_rec_ema_us = 10000.0;
 static unsigned long long                g_late_skips = 0;
 static bool g_skipped_last = false; // the last tick's picture was left out
+// Dynamic resolution: images of the frame are drawn into the top-left part of their pixels, this
+// fraction of each side, and the screen shows that part stretched. Lowered while the GPU finishes
+// pictures well after the GL thread has issued them, raised again when it keeps up. Each thread
+// holds the scale of the picture it works on: the game thread the one it records, the GL thread
+// the one it draws (set from the list), so a change lands on a whole picture.
+static std::atomic<float>                g_dyn_wanted{1.0f};
+static thread_local float                t_dyn = 1.0f;
+static double                            g_tail_ema_us = 0.0;
+static int                               g_dyn_hold = 0;
+static constexpr float                   kDynMin = 0.70f;
 static void NoteFramePresented() {
     const uint64_t start = g_frame_start_us.exchange(0);
     if (start == 0) return;
@@ -147,6 +157,23 @@ static void NoteFramePresented() {
     }
     const double ema = g_frame_ema_us.load();
     g_frame_ema_us.store(static_cast<uint32_t>(ema + (took - ema) * 0.05));
+    // The GPU's tail: the time from the end of issuing to the picture's present.
+    const double tail = std::max(0.0, took - static_cast<double>(g_frame_render_us.load()));
+    g_tail_ema_us += (tail - g_tail_ema_us) * 0.1;
+    if (g_dyn_hold > 0) {
+        g_dyn_hold--;
+    } else {
+        float dyn = g_dyn_wanted.load();
+        if (g_tail_ema_us > 5000.0 && dyn > kDynMin + 0.001f) {
+            dyn = std::max(kDynMin, dyn - 0.05f);
+            g_dyn_wanted.store(dyn);
+            g_dyn_hold = 30;
+        } else if (g_tail_ema_us < 1500.0 && dyn < 0.999f) {
+            dyn = std::min(1.0f, dyn + 0.05f);
+            g_dyn_wanted.store(dyn);
+            g_dyn_hold = 90;
+        }
+    }
 }
 static bool                              g_worker_on = false;
 static unsigned long long                g_busy_skips = 0;
@@ -364,10 +391,15 @@ bool WideInfo(const TextureInfo &info) {
 struct Place {
     float sx, sy, ox; // logical to pixels: x * sx + ox, y * sy
 };
+// The pixels an image's picture uses across: all of them, or for an image of the frame the dynamic scale's part.
+float RegionW(const TextureInfo &info, bool wide) { return wide ? info.pixel_width * t_dyn : static_cast<float>(info.pixel_width); }
 Place PlaceOf(const TextureInfo &info, bool wide) {
-    const float sy = static_cast<float>(info.pixel_height) / std::max(1u, info.height);
-    if (!wide) return {static_cast<float>(info.pixel_width) / std::max(1u, info.width), sy, 0.0f};
-    return {sy, sy, std::floor((static_cast<float>(info.pixel_width) - info.width * sy) * 0.5f)};
+    if (!wide) {
+        return {static_cast<float>(info.pixel_width) / std::max(1u, info.width),
+                static_cast<float>(info.pixel_height) / std::max(1u, info.height), 0.0f};
+    }
+    const float sy = static_cast<float>(info.pixel_height) / std::max(1u, info.height) * t_dyn;
+    return {sy, sy, std::floor((RegionW(info, true) - info.width * sy) * 0.5f)};
 }
 Place PlaceOf(const VglTexture &texture) { return PlaceOf(texture.info, texture.wide); }
 
@@ -591,7 +623,7 @@ void PresentImage(VglTexture *image) {
         for (auto &slot : g_prof_slots) slot = 0;
         g_tick_wall_us = 0;
         g_vita_wait_us = 0;
-        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
+        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up; resolution %.0f%%, GPU tail %.1f ms); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_dyn_wanted.load() * 100.0, g_tail_ema_us / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
         g_batched_draws = g_batch_flushes = 0;
         g_draws_discard = g_draws_plain = 0;
         g_hoisted = 0;
@@ -785,7 +817,7 @@ bool BindTarget(VglTexture *texture) {
     S().target_ox = place.ox;
     S().target_extends = texture->wide && g_wide;
     S().target_left = S().target_extends ? -place.ox / place.sx : 0.0f;
-    S().target_right = S().target_extends ? (texture->info.pixel_width - place.ox) / place.sx
+    S().target_right = S().target_extends ? (RegionW(texture->info, texture->wide) - place.ox) / place.sx
                                           : static_cast<float>(texture->info.width);
     if (S().bound_fbo == texture->fbo) {
         return true;
@@ -877,14 +909,15 @@ void DrawImageToScreen(VglTexture *image) {
     S().target_sx = S().target_sy = 1.0f;
     const float h = static_cast<float>(kScreenHeight);
     if (image->wide && g_wide) {
-        DrawTexturedQuad(0, 0, static_cast<float>(kScreenWidth), h, 0, 0, 1, 1, 1, 1);
+        const float part = image->wide ? t_dyn : 1.0f;
+        DrawTexturedQuad(0, 0, static_cast<float>(kScreenWidth), h, 0, 0, part, part, 1, 1);
     } else {
         // 4:3: the frame in the middle of the picture.
         const Place place = PlaceOf(*image);
         const float pw = static_cast<float>(std::max(1u, image->info.pixel_width));
         const float u0 = place.ox / pw, u1 = (place.ox + image->info.width * place.sx) / pw;
         const float w = S().config.logical_width * FrameScale();
-        DrawTexturedQuad((kScreenWidth - w) / 2.0f, 0, w, h, u0, 0, u1 - u0, 1, 1, 1);
+        DrawTexturedQuad((kScreenWidth - w) / 2.0f, 0, w, h, u0, 0, u1 - u0, image->wide ? t_dyn : 1.0f, 1, 1);
     }
     S().bound_fbo = ~0u;
 }
@@ -1797,7 +1830,7 @@ void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const T
         return;
     }
     const Place place = PlaceOf(*target);
-    const float left = -place.ox / place.sx, right = (target->info.pixel_width - place.ox) / place.sx;
+    const float left = -place.ox / place.sx, right = (RegionW(target->info, target->wide) - place.ox) / place.sx;
     const float width = static_cast<float>(target->info.width), height = static_cast<float>(target->info.height);
     VglTexture *texture = binding.texture == kNullTexture ? nullptr : Resolve(binding.texture);
     // An image of the frame shows its own sides and untextured spans are solid: both are flanked. A
@@ -2539,7 +2572,7 @@ LogicalRect VisibleLogicalRect(TextureHandle target) {
     auto info = GetTextureInfo(target);
     if (!info || !WideInfo(*info)) return LogicalFrame();
     const Place place = PlaceOf(*info, true);
-    return {-place.ox / place.sx, 0.0f, info->pixel_width / place.sx, S().config.logical_height};
+    return {-place.ox / place.sx, 0.0f, RegionW(*info, true) / place.sx, S().config.logical_height};
 }
 
 void ExecClear(bool clear_color, const uint8_t color[4], bool clear_depth, float depth, const LogicalRect *rect) {
@@ -2622,9 +2655,9 @@ bool ExecBlit(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect
     if (from->wide && to->wide && covers(src_rect.x, src_rect.w, from->info.width) &&
         covers(dst_rect.x, dst_rect.w, to->info.width)) {
         (src_rect.w < 0 ? sx1 : sx0) = 0.0f;
-        (src_rect.w < 0 ? sx0 : sx1) = fw;
+        (src_rect.w < 0 ? sx0 : sx1) = RegionW(from->info, true);
         (dst_rect.w < 0 ? dx1 : dx0) = 0.0f;
-        (dst_rect.w < 0 ? dx0 : dx1) = static_cast<float>(to->info.pixel_width);
+        (dst_rect.w < 0 ? dx0 : dx1) = RegionW(to->info, true);
     }
     const float save_sx = S().target_sx, save_sy = S().target_sy;
     glMatrixMode(GL_PROJECTION);
@@ -3211,6 +3244,7 @@ void BeginRecording(RecordingKind kind) {
     }
     S().recording = true;
     g_api_target = kMainTarget;
+    if (kind == RecordingKind::Game) t_dyn = g_dyn_wanted.load();
     if (kind == RecordingKind::Game && g_worker_on) {
         // Whether this tick's picture will be drawn, decided now so the game can leave out work only a
         // drawn picture needs (shadow volumes): due by the pacing, and the GL thread free.
@@ -3300,8 +3334,10 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         }
         std::shared_ptr<Commands> commands = found->second;
         g_canonical_inflight++;
-        GlEnqueue([commands] {
+        const float dyn = t_dyn;
+        GlEnqueue([commands, dyn] {
             struct Done { ~Done() { g_canonical_inflight--; } } done;
+            t_dyn = dyn;
             const uint64_t canonical_start = sceKernelGetProcessTimeWide();
             g_frame_start_us.store(canonical_start);
             {
