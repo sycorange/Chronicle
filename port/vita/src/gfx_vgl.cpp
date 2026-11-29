@@ -101,6 +101,7 @@ static int g_volume_offset = 0;
 // Snapshots of the main image: copied, or reused because the main image has not changed since but
 // for draws that sample the copy (a run of sprites over the frame); and the main depth's last user.
 static unsigned long long g_snap_copied = 0, g_snap_reused = 0, g_depth_dropped = 0;
+static unsigned long long g_snap_why_overlap = 0, g_snap_why_other = 0;
 static std::map<std::string, unsigned long long> g_snap_names;
 static unsigned long long g_batched_draws = 0, g_batch_flushes = 0;
 static unsigned long long g_draws_discard = 0, g_draws_plain = 0;
@@ -590,9 +591,11 @@ void PresentImage(VglTexture *image) {
                 std::snprintf(part, sizeof part, " %s %.1f", name.c_str(), n / 300.0);
                 names += part;
             }
-            std::fprintf(stderr, "prof:   snapshots a present: %.1f copied, %.1f reused (copied into:%s); main depth let go early %.1f\n",
-                         g_snap_copied / 300.0, g_snap_reused / 300.0, names.c_str(), g_depth_dropped / 300.0);
+            std::fprintf(stderr, "prof:   snapshots a present: %.1f copied, %.1f reused (copied into:%s; again because of 2D over what is read %.1f, 3D or clears %.1f); main depth let go early %.1f\n",
+                         g_snap_copied / 300.0, g_snap_reused / 300.0, names.c_str(), g_snap_why_overlap / 300.0,
+                         g_snap_why_other / 300.0, g_depth_dropped / 300.0);
             g_snap_copied = g_snap_reused = g_depth_dropped = 0;
+            g_snap_why_overlap = g_snap_why_other = 0;
             g_snap_names.clear();
         }
 
@@ -2581,6 +2584,7 @@ bool ExecBlit(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect
 // Snapshot targets whose copy still matches the main image (only while running a list).
 std::vector<TextureHandle> g_snap_fresh;
 bool                       g_snap_tracking = false;
+bool                       g_snap_skip_next = false; // Run's plan: the next snapshot's copy would be the same
 
 
 bool ExecSnapshot(TextureHandle dst) {
@@ -2589,11 +2593,11 @@ bool ExecSnapshot(TextureHandle dst) {
         return false;
     }
     if (g_snap_tracking) {
-        if (std::find(g_snap_fresh.begin(), g_snap_fresh.end(), dst) != g_snap_fresh.end()) {
+        if (g_snap_skip_next) {
+            g_snap_skip_next = false;
             g_snap_reused++;
             return true;
         }
-        g_snap_fresh.push_back(dst);
         g_snap_copied++;
         std::string name = "?";
         for (const auto &[n, h] : S().named) if (h == dst) { name = n; break; }
@@ -2725,6 +2729,7 @@ std::vector<uint8_t> PlanHoist(const Commands &commands) {
 }
 
 void NoteMainWrite(const Command &c) {
+    return;
     if (!g_snap_tracking || g_snap_fresh.empty()) return;
     bool writes_main = false;
     switch (c.kind) {
@@ -2828,6 +2833,72 @@ bool ExperimentSkips(const Command &c) {
     }
 }
 
+// Which snapshots of the main image can keep the copy taken earlier into the same target: since it,
+// only 2D was drawn into the main image, and none of it where the draws sampling the new copy read.
+// Each copy costs the GPU a whole break in the main image's drawing (store, copy, load again).
+struct Box {
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    void  Add(float x, float y) { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y); }
+    bool  Empty() const { return x1 < x0; }
+    bool  Meets(const Box &o) const { return !Empty() && !o.Empty() && x0 <= o.x1 && o.x0 <= x1 && y0 <= o.y1 && o.y0 <= y1; }
+};
+std::vector<uint8_t> PlanSnapshots(const Commands &commands) {
+    const size_t         n = commands.size();
+    std::vector<uint8_t> skip(n, 0);
+    const float          width = S().config.logical_width;
+    struct Fresh {
+        TextureHandle    dst;
+        std::vector<Box> written;
+    };
+    std::vector<Fresh> fresh;
+    for (size_t i = 0; i < n; i++) {
+        const Command &c = commands[i];
+        if (c.kind == Command::Kind::Snapshot) {
+            auto it = std::find_if(fresh.begin(), fresh.end(), [&](const Fresh &f) { return f.dst == c.dst; });
+            if (it != fresh.end()) {
+                // What the draws up to the next snapshot into it read from the copy.
+                Box  read;
+                bool everything = false;
+                for (size_t k = i + 1; k < n; k++) {
+                    const Command &r = commands[k];
+                    if (r.kind == Command::Kind::Snapshot && r.dst == c.dst) break;
+                    if (r.binding.texture != c.dst) continue;
+                    if (r.kind != Command::Kind::Draw) { everything = true; break; }
+                    for (const Vertex2D &v : r.vertices) read.Add(v.u, v.v);
+                }
+                if (!read.Empty()) { read.x0 -= 2; read.y0 -= 2; read.x1 += 2; read.y1 += 2; }
+                bool meets = everything;
+                for (const Box &w : it->written) meets = meets || w.Meets(read);
+                if (!meets) {
+                    skip[i] = 1;
+                    continue;
+                }
+                g_snap_why_overlap++;
+                it->written.clear();
+            } else {
+                fresh.push_back({c.dst, {}});
+            }
+            continue;
+        }
+        const bool writes_main = ((c.kind == Command::Kind::Draw || c.kind == Command::Kind::Mesh || c.kind == Command::Kind::Clear) &&
+                                  c.target == kMainTarget) ||
+                                 (c.kind == Command::Kind::Blit && c.dst == kMainTarget);
+        if (!writes_main) continue;
+        if (c.kind != Command::Kind::Draw) {
+            if (!fresh.empty()) g_snap_why_other++;
+            fresh.clear();
+            continue;
+        }
+        Box box;
+        for (const Vertex2D &v : c.vertices) box.Add(v.x, v.y);
+        if (box.x0 <= 0.0f) box.x0 = -1e30f; // reaches the side: goes on past it
+        if (box.x1 >= width) box.x1 = 1e30f;
+        box.x0 -= 1; box.y0 -= 1; box.x1 += 1; box.y1 += 1;
+        for (Fresh &f : fresh) f.written.push_back(box);
+    }
+    return skip;
+}
+
 void Run(const Commands &commands, bool draws_on_main_only) {
     TextureHandle saved;
     if (g_experiment != 0) {
@@ -2863,6 +2934,8 @@ void Run(const Commands &commands, bool draws_on_main_only) {
         g_snap_fresh.clear();
         g_snap_tracking = true;
     }
+    std::vector<uint8_t> snap_skip;
+    if (!draws_on_main_only) snap_skip = PlanSnapshots(commands);
     for (size_t i = 0; i < commands.size(); i++) {
         const Command &c = commands[i];
         if (!draws_on_main_only && last_depth < commands.size() && i == last_depth + 1) {
@@ -2877,7 +2950,9 @@ void Run(const Commands &commands, bool draws_on_main_only) {
         if (skip_main_reads && (c.kind == Command::Kind::Snapshot ||
                                 (c.kind == Command::Kind::Blit && (c.src == kMainTarget || c.src == kPreviousFrame)))) continue;
         GlLock lock(g_gl_mutex);
+        g_snap_skip_next = !snap_skip.empty() && snap_skip[i] != 0;
         RunOne(c);
+        g_snap_skip_next = false;
     }
     GlLock lock(g_gl_mutex);
     g_snap_tracking = false;
