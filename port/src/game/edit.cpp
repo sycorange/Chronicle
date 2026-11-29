@@ -59,6 +59,8 @@
 
 #ifdef __vita__
 namespace gfx { bool VitaTickShown(); }
+#include <psp2/kernel/processmgr.h>
+extern "C" void VitaLogicProf(int slot, unsigned long long us);
 #endif
 
 namespace dc::game {
@@ -1815,6 +1817,9 @@ void EdDrawCharacter(CCharacter *player, int player_draw_mask, int npc_count, CN
         TexManager.ReloadTexture(Vif1Packet, 22);
         MGBeginDrawShadow(*reinterpret_cast<sceGsTex0 *>(&TexManager.GetTexture("shadow_buff", -1)->tex0));
 
+#ifdef __vita__
+        const unsigned long long vita_shadow_t0 = sceKernelGetProcessTimeWide();
+#endif
         if (player_draw_mask & 2) {
             player->DrawShadow();
         }
@@ -1827,6 +1832,9 @@ void EdDrawCharacter(CCharacter *player, int player_draw_mask, int npc_count, CN
         }
 
         MGEndDrawShadow(0x34);
+#ifdef __vita__
+        VitaLogicProf(11, sceKernelGetProcessTimeWide() - vita_shadow_t0);
+#endif
         MGSetPLight(light_direction, light_colour);
     }
 

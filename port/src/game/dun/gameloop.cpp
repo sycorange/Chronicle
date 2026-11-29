@@ -2285,7 +2285,7 @@ void DunMainDraw() {
     }
 
 #ifdef __vita__
-    if (gfx::VitaTickShown()) VITA_DUN(4, Draw_MainUnitShadow()); // no picture this tick: no shadow volumes
+    if (gfx::VitaTickShown()) VITA_DUN(10, Draw_MainUnitShadow()); // no picture this tick: no shadow volumes
 #else
     Draw_MainUnitShadow();
 #endif

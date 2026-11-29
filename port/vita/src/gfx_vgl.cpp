@@ -78,6 +78,25 @@ static void SaveShadowsSetting() {
         std::fclose(file);
     }
 }
+// Wide (the picture fills the screen, more of the world at the sides) or 4:3: L + R + Right switches,
+// and the choice is kept in ux0:data/chronicle/aspect.txt.
+static std::atomic<bool> g_wide{true};
+static const char *const kAspectFile = "ux0:data/chronicle/aspect.txt";
+static void LoadAspectSetting() {
+    if (std::FILE *file = std::fopen(kAspectFile, "r")) {
+        char text[8] = {};
+        std::fgets(text, sizeof text, file);
+        std::fclose(file);
+        g_wide = text[0] != '4';
+    }
+    std::fprintf(stderr, "gfx: picture %s (L + R + Right switches)\n", g_wide ? "wide" : "4:3");
+}
+static void SaveAspectSetting() {
+    if (std::FILE *file = std::fopen(kAspectFile, "w")) {
+        std::fputs(g_wide ? "wide\n" : "4:3\n", file);
+        std::fclose(file);
+    }
+}
 static int g_volume_offset = 0;
 static unsigned long long g_batched_draws = 0, g_batch_flushes = 0;
 static unsigned long long g_draws_discard = 0, g_draws_plain = 0;
@@ -186,9 +205,9 @@ static std::unordered_map<uint64_t, bool>                       g_game_meshes;
 static int g_exp_mode = 0;
 static const char *const kExpNames[4] = {"normal", "side work first", "no copies of the main image", "side work first + no copies"};
 static unsigned long long g_hoisted = 0;
-static unsigned long long g_logic_us[10] = {};
-static const char *const kLogicNames[10] = {"loop", "move", "edit mode|dungeon draw", "camera|player draw", "area clip|snd driver", "main draw|dungeon map", "mouse|monsters", "after draw|dungeon sound", "recording", "snd se seq"};
-extern "C" void VitaLogicProf(int slot, unsigned long long us) { if (slot >= 0 && slot < 10) g_logic_us[slot] += us; }
+static unsigned long long g_logic_us[12] = {};
+static const char *const kLogicNames[12] = {"loop", "move", "edit mode|dungeon draw", "camera|player draw", "area clip|snd driver", "main draw|dungeon map", "mouse|monsters", "after draw|dungeon sound", "recording", "snd se seq", "dungeon shadows", "character shadows"};
+extern "C" void VitaLogicProf(int slot, unsigned long long us) { if (slot >= 0 && slot < 12) g_logic_us[slot] += us; }
 static inline void UseFfp() { if (g_cur_program != 0) { glUseProgram(0); g_cur_program = 0; } }
 static inline uint64_t ProfNow() { return sceKernelGetProcessTimeWide(); }
 static unsigned long long g_kind_us[6] = {}, g_kind_n[6] = {}, g_upload_bytes = 0, g_upload_n = 0, g_new_vbo_n = 0;
@@ -233,6 +252,7 @@ struct VglTexture {
     GLuint                attached_depth = 0; // the depth attached now: its own, or the main image's
     bool                  keeps_depth = false; // depth stored across scenes (only targets drawn with depth)
     bool                  loads_depth = false; // and loaded again: from the first scene after it was stored
+    bool                  wide = false; // an image of the frame: the logical frame centred in a wider picture
 };
 
 struct VglState {
@@ -250,6 +270,9 @@ struct VglState {
     GLuint                                            main_depth = 0;         // the main images' shared depth
     uint32_t                                          main_w = 0, main_h = 0;
     float                                             target_sx = 1.0f, target_sy = 1.0f; // logical to target pixels
+    float                                             target_ox = 0.0f;  // pixel column of logical x 0
+    bool                                              target_extends = false; // wide picture: what reaches the frame's sides goes on
+    float                                             target_left = 0.0f, target_right = 0.0f; // its logical extent then
     TextureHandle                                     next_texture = 3;
     MeshHandle                                        next_mesh = 1;
     std::unordered_map<TextureHandle, VglTexture>     textures;
@@ -316,10 +339,27 @@ constexpr std::array<float, 16> kIdentity = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
 float FrameScale() { return kScreenHeight / S().config.logical_height; }
 float FrameOffsetX() { return (kScreenWidth - S().config.logical_width * FrameScale()) / 2.0f; }
 
+// Images of the frame (render targets that share the main depth or are frame targets) hold the
+// logical frame centred in a picture as wide as the screen's shape: Wide shows all of it, 4:3 the
+// frame. Everything else maps its logical size onto its pixels.
+bool WideInfo(const TextureInfo &info) {
+    return info.render_target && (info.shares_main_depth || info.frame_target);
+}
+struct Place {
+    float sx, sy, ox; // logical to pixels: x * sx + ox, y * sy
+};
+Place PlaceOf(const TextureInfo &info, bool wide) {
+    const float sy = static_cast<float>(info.pixel_height) / std::max(1u, info.height);
+    if (!wide) return {static_cast<float>(info.pixel_width) / std::max(1u, info.width), sy, 0.0f};
+    return {sy, sy, std::floor((static_cast<float>(info.pixel_width) - info.width * sy) * 0.5f)};
+}
+Place PlaceOf(const VglTexture &texture) { return PlaceOf(texture.info, texture.wide); }
+
 TextureHandle AddTexture(const TextureInfo &info) {
     TextureHandle handle = S().next_texture++;
     VglTexture    texture;
     texture.info = info;
+    texture.wide = WideInfo(info);
     S().textures[handle] = std::move(texture);
     return handle;
 }
@@ -328,6 +368,15 @@ TextureInfo TargetInfo(uint32_t w, uint32_t h, bool alpha, bool shares_depth, bo
     float    scale = S().render_scale;
     uint32_t pw = static_cast<uint32_t>(std::lround(w * scale));
     uint32_t ph = static_cast<uint32_t>(std::lround(h * scale));
+    if ((shares_depth || frame) && S().main_w != 0) {
+        // As wide as the main image, in proportion to its logical width.
+        pw = (static_cast<uint32_t>(std::lround(S().main_w * (w / S().config.logical_width))) + 1u) & ~1u;
+        if (shares_depth && w == static_cast<uint32_t>(S().config.logical_width) &&
+            h == static_cast<uint32_t>(S().config.logical_height)) {
+            pw = S().main_w;
+            ph = S().main_h;
+        }
+    }
     return {w, h, pw, ph, TextureFormat::Rgba8, 1, alpha, true, shares_depth, frame};
 }
 
@@ -453,8 +502,8 @@ void PresentImage(VglTexture *image) {
                      g_sub_us[0] / 300e3, g_sub_us[1] / 300e3, g_sub_us[2] / 300e3, g_sub_us[3] / 300e3, g_sub_us[4] / 300e3,
                      g_sub_us[5] / 300e3, g_sub_us[6] / 300e3, g_d2_verts / 300.0);
         if (S().prof_ticks) {
-            char line[512]; int len = std::snprintf(line, sizeof line, "prof:   logic per tick (ms):");
-            for (int i = 0; i < 10; i++) len += std::snprintf(line + len, sizeof line - len, " %s %.2f%s", kLogicNames[i], g_logic_us[i] / 1000.0 / S().prof_ticks, i < 9 ? "," : "");
+            char line[768]; int len = std::snprintf(line, sizeof line, "prof:   logic per tick (ms):");
+            for (int i = 0; i < 12; i++) len += std::snprintf(line + len, sizeof line - len, " %s %.2f%s", kLogicNames[i], g_logic_us[i] / 1000.0 / S().prof_ticks, i < 11 ? "," : "");
             std::fprintf(stderr, "%s\n", line);
         }
         for (auto &v : g_logic_us) v = 0;
@@ -630,8 +679,14 @@ bool BindTarget(VglTexture *texture) {
     if (texture == nullptr || texture->fbo == 0) {
         return false;
     }
-    S().target_sx = static_cast<float>(texture->info.pixel_width) / std::max(1u, texture->info.width);
-    S().target_sy = static_cast<float>(texture->info.pixel_height) / std::max(1u, texture->info.height);
+    const Place place = PlaceOf(*texture);
+    S().target_sx = place.sx;
+    S().target_sy = place.sy;
+    S().target_ox = place.ox;
+    S().target_extends = texture->wide && g_wide;
+    S().target_left = S().target_extends ? -place.ox / place.sx : 0.0f;
+    S().target_right = S().target_extends ? (texture->info.pixel_width - place.ox) / place.sx
+                                          : static_cast<float>(texture->info.width);
     if (S().bound_fbo == texture->fbo) {
         return true;
     }
@@ -645,7 +700,7 @@ bool BindTarget(VglTexture *texture) {
     glViewport(0, 0, texture->info.pixel_width, texture->info.pixel_height);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    glOrtho(0, texture->info.pixel_width, 0, texture->info.pixel_height, 0, -1);
+    glOrtho(-place.ox, texture->info.pixel_width - place.ox, 0, texture->info.pixel_height, 0, -1);
     glMatrixMode(GL_MODELVIEW);
     S().bound_fbo = texture->fbo;
     return true;
@@ -718,8 +773,17 @@ void DrawImageToScreen(VglTexture *image) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     S().target_sx = S().target_sy = 1.0f;
-    const float w = S().config.logical_width * FrameScale(), h = static_cast<float>(kScreenHeight);
-    DrawTexturedQuad((kScreenWidth - w) / 2.0f, 0, w, h, 0, 0, 1, 1, 1, 1);
+    const float h = static_cast<float>(kScreenHeight);
+    if (image->wide && g_wide) {
+        DrawTexturedQuad(0, 0, static_cast<float>(kScreenWidth), h, 0, 0, 1, 1, 1, 1);
+    } else {
+        // 4:3: the frame in the middle of the picture.
+        const Place place = PlaceOf(*image);
+        const float pw = static_cast<float>(std::max(1u, image->info.pixel_width));
+        const float u0 = place.ox / pw, u1 = (place.ox + image->info.width * place.sx) / pw;
+        const float w = S().config.logical_width * FrameScale();
+        DrawTexturedQuad((kScreenWidth - w) / 2.0f, 0, w, h, u0, 0, u1 - u0, 1, 1, 1);
+    }
     S().bound_fbo = ~0u;
 }
 
@@ -752,6 +816,9 @@ void PrepareIndexed(VglTexture &texture, TextureHandle palette_handle) {
 }
 
 // Binds the texture of a draw; false when it cannot be drawn (unknown, a render target, no palette).
+// Where logical u 0 lies in the texture BindTexture bound last (images of the frame: past their sides).
+float g_u_offset = 0.0f;
+
 bool BindTexture(const TextureBinding &binding, float &u_scale, float &v_scale) {
     VglTexture *resolved = Resolve(binding.texture);
     if (resolved == nullptr || resolved->gl == 0 || (resolved->is_target && resolved->fbo == S().bound_fbo)) {
@@ -771,8 +838,16 @@ bool BindTexture(const TextureBinding &binding, float &u_scale, float &v_scale) 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, binding.wrap_u == Wrap::Repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, binding.wrap_v == Wrap::Repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
-    u_scale = 1.0f / std::max(1u, texture.info.width);
-    v_scale = 1.0f / std::max(1u, texture.info.height);
+    if (texture.wide) {
+        const Place place = PlaceOf(texture);
+        u_scale = place.sx / std::max(1u, texture.info.pixel_width);
+        v_scale = place.sy / std::max(1u, texture.info.pixel_height);
+        g_u_offset = place.ox / std::max(1u, texture.info.pixel_width);
+    } else {
+        u_scale = 1.0f / std::max(1u, texture.info.width);
+        v_scale = 1.0f / std::max(1u, texture.info.height);
+        g_u_offset = 0.0f;
+    }
     return true;
 }
 
@@ -818,6 +893,25 @@ void ApplyBlend(const DrawState &state) {
     glBlendFunc(sf, df);
 }
 
+// A rect on the bound target that reaches a side of the logical frame goes on to the picture's edge
+// when the picture shows past the frame (Wide): retail's screen edge was the frame's.
+void ExtendX(float &x0, float &x1) {
+    if (!S().target_extends) return;
+    const float width = S().config.logical_width;
+    if (x0 <= 0.0f && x1 > 0.0f) x0 = std::min(x0, S().target_left);
+    if (x1 >= width && x0 < width) x1 = std::max(x1, S().target_right);
+}
+// Scissors the bound target to a logical rect (y up, as targets are drawn: logical rows as they are).
+void ScissorLogical(const LogicalRect &rect, bool extend) {
+    float x0 = rect.x, x1 = rect.x + rect.w;
+    if (extend) ExtendX(x0, x1);
+    const float sx = S().target_sx, sy = S().target_sy, ox = S().target_ox;
+    const int   x = static_cast<int>(std::floor(x0 * sx + ox)), y = static_cast<int>(std::floor(rect.y * sy));
+    const int   w = static_cast<int>(std::ceil((x1 - x0) * sx)), h = static_cast<int>(std::ceil(rect.h * sy));
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x, y, std::max(0, w), std::max(0, h));
+}
+
 void ApplyState(const DrawState &state) {
     ApplyBlend(state);
     if (state.alpha_test && state.alpha_func != AlphaFunc::Always) {
@@ -846,13 +940,7 @@ void ApplyState(const DrawState &state) {
     }
     glDepthMask(state.depth_write ? GL_TRUE : GL_FALSE);
     if (state.scissor && std::isfinite(state.scissor_rect.w) && std::isfinite(state.scissor_rect.h)) {
-        const float sx = S().target_sx, sy = S().target_sy;
-        int x = static_cast<int>(std::floor(state.scissor_rect.x * sx));
-        int y = static_cast<int>(std::floor(state.scissor_rect.y * sy));
-        int w = static_cast<int>(std::ceil(state.scissor_rect.w * sx));
-        int h = static_cast<int>(std::ceil(state.scissor_rect.h * sy));
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(x, y, std::max(0, w), std::max(0, h)); // targets are drawn y up: logical rows as they are
+        ScissorLogical(state.scissor_rect, state.extend_scissor);
     } else {
         glDisable(GL_SCISSOR_TEST);
     }
@@ -896,7 +984,7 @@ void PushVertex(const Vertex2D &v, bool textured, float u_scale, float v_scale, 
     S().positions.push_back(v.x * S().target_sx);
     S().positions.push_back(v.y * S().target_sy);
     S().positions.push_back(1.0f - v.z); // GS depth 1 near: GL 0 near
-    S().uvs.push_back(v.u * u_scale);
+    S().uvs.push_back(v.u * u_scale + g_u_offset);
     S().uvs.push_back(v.v * v_scale);
     for (int c = 0; c < 3; c++) {
         int value = textured ? v.color[c] * 2 : v.color[c]; // textured: 0x80 is 1.0
@@ -990,8 +1078,9 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     // two of them so the last frame stays readable as kPreviousFrame.
     // The main images at the render scale (1: the PS2's 640x480; GPU memory is short), stretched to
     // the letterboxed screen at present.
-    const uint32_t main_w = static_cast<uint32_t>(std::lround(config.logical_width * S().render_scale));
+    // As wide as the screen's shape (848 x 480 at scale 1): the frame in the middle, the sides for Wide.
     const uint32_t main_h = static_cast<uint32_t>(std::lround(config.logical_height * S().render_scale));
+    const uint32_t main_w = (static_cast<uint32_t>(std::lround(main_h * static_cast<double>(kScreenWidth) / kScreenHeight)) + 1u) & ~1u;
     S().main_w = main_w;
     S().main_h = main_h;
     glGenRenderbuffers(1, &S().main_depth);
@@ -1011,6 +1100,7 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
                  config.logical_height, FrameScale());
     g_worker_on = true;
     LoadShadowsSetting();
+    LoadAspectSetting();
 }
 
 RendererFeatures ActiveRendererFeatures() { return {0, true, true, true, true, false, false}; }
@@ -1385,7 +1475,7 @@ struct Batch2D {
     TextureBinding binding{};
     DrawState      state{};
     bool           textured = false;
-    float          u_scale = 1.0f, v_scale = 1.0f;
+    float          u_scale = 1.0f, v_scale = 1.0f, u_offset = 0.0f;
 };
 Batch2D g_batch2d;
 bool    g_batching2d = false;
@@ -1402,8 +1492,8 @@ void Flush2D() {
     S().colors.clear();
 }
 
-void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const TextureBinding &binding,
-                const DrawState &state) {
+void ExecDraw2DCore(Primitive primitive, std::span<const Vertex2D> vertices, const TextureBinding &binding,
+                    const DrawState &state) {
     if (!S().ready || vertices.empty()) {
         S().skipped_other++;
         return;
@@ -1412,11 +1502,12 @@ void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const T
     const bool joins = g_batching2d && !lines && g_batch2d.active && g_batch2d.target == S().target &&
                        g_batch2d.binding == binding && g_batch2d.state == state;
     const uint64_t d2b_t0 = ProfNow();
-    float u_scale = 1.0f, v_scale = 1.0f;
+    float u_scale = 1.0f, v_scale = 1.0f, u_offset = 0.0f;
     bool  textured = false;
     if (joins) {
         textured = g_batch2d.textured;
         u_scale = g_batch2d.u_scale;
+        u_offset = g_batch2d.u_offset;
         v_scale = g_batch2d.v_scale;
         g_batched_draws++;
     } else {
@@ -1427,6 +1518,7 @@ void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const T
             return;
         }
         textured = binding.texture != kNullTexture && BindTexture(binding, u_scale, v_scale);
+        u_offset = textured ? g_u_offset : 0.0f;
         if (binding.texture != kNullTexture && !textured) {
             S().skipped_texture++;
             return; // a texture that cannot be shown yet (a render target): skip rather than draw a blank quad
@@ -1479,7 +1571,7 @@ void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const T
             pos[0] = v.x * sx;
             pos[1] = v.y * sy;
             pos[2] = 1.0f - v.z; // GS depth 1 near: GL 0 near
-            uv[0] = v.u * u_scale;
+            uv[0] = v.u * u_scale + u_offset;
             uv[1] = v.v * v_scale;
             for (int c = 0; c < 3; c++) {
                 const int value = textured ? v.color[c] * 2 : v.color[c]; // textured: 0x80 is 1.0
@@ -1508,7 +1600,122 @@ void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const T
         g_batch2d.state = state;
         g_batch2d.textured = textured;
         g_batch2d.u_scale = u_scale;
+        g_batch2d.u_offset = u_offset;
         g_batch2d.v_scale = v_scale;
+    }
+}
+// --- Wide: 2D that reaches the frame's sides goes on to the picture's edge (Kazarov's draw.cpp) -------
+namespace {
+
+struct Corners {
+    float           x[2];
+    float           y[2];
+    const Vertex2D *at[2][2]; // [right][bottom]
+};
+
+// The quad's corners when its four vertices are those of an axis-aligned rectangle.
+bool AxisAligned(const Vertex2D *quad, Corners &corners) {
+    corners.x[0] = std::min({quad[0].x, quad[1].x, quad[2].x, quad[3].x});
+    corners.x[1] = std::max({quad[0].x, quad[1].x, quad[2].x, quad[3].x});
+    corners.y[0] = std::min({quad[0].y, quad[1].y, quad[2].y, quad[3].y});
+    corners.y[1] = std::max({quad[0].y, quad[1].y, quad[2].y, quad[3].y});
+    if (!(corners.x[1] > corners.x[0]) || !(corners.y[1] > corners.y[0])) return false;
+    uint32_t seen = 0;
+    for (int i = 0; i < 4; i++) {
+        const bool on_x = quad[i].x == corners.x[0] || quad[i].x == corners.x[1];
+        const bool on_y = quad[i].y == corners.y[0] || quad[i].y == corners.y[1];
+        if (!on_x || !on_y) return false;
+        const int right = quad[i].x == corners.x[1] ? 1 : 0;
+        const int bottom = quad[i].y == corners.y[1] ? 1 : 0;
+        corners.at[right][bottom] = &quad[i];
+        seen |= 1u << (right + 2 * bottom);
+    }
+    return seen == 0xF;
+}
+
+float Bilerp(float a, float b, float c, float d, float tx, float ty) {
+    return (a * (1.0f - tx) + b * tx) * (1.0f - ty) + (c * (1.0f - tx) + d * tx) * ty;
+}
+
+// The quad's attributes at (x, y): texture coordinates continue past its edges, colour, fog and depth stop.
+Vertex2D Continue(const Corners &q, float x, float y) {
+    const float     tx = (x - q.x[0]) / (q.x[1] - q.x[0]);
+    const float     ty = (y - q.y[0]) / (q.y[1] - q.y[0]);
+    const float     cx = std::clamp(tx, 0.0f, 1.0f), cy = std::clamp(ty, 0.0f, 1.0f);
+    const Vertex2D &a = *q.at[0][0], &b = *q.at[1][0], &c = *q.at[0][1], &d = *q.at[1][1];
+    Vertex2D        out = {};
+    out.x = x;
+    out.y = y;
+    out.u = Bilerp(a.u, b.u, c.u, d.u, tx, ty);
+    out.v = Bilerp(a.v, b.v, c.v, d.v, tx, ty);
+    out.z = Bilerp(a.z, b.z, c.z, d.z, cx, cy);
+    for (int i = 0; i < 4; i++)
+        out.color[i] = static_cast<uint8_t>(std::lround(Bilerp(a.color[i], b.color[i], c.color[i], d.color[i], cx, cy)));
+    out.fog = static_cast<uint8_t>(std::lround(Bilerp(a.fog, b.fog, c.fog, d.fog, cx, cy)));
+    return out;
+}
+
+unsigned long long g_wide_stretched = 0, g_wide_flanked = 0;
+
+} // namespace
+
+void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const TextureBinding &binding,
+                const DrawState &state) {
+    const bool quads = primitive == Primitive::Quads || (primitive == Primitive::TriangleStrip && vertices.size() == 4);
+    VglTexture *target = (S().ready && g_wide && quads && vertices.size() >= 4) ? Resolve(S().target) : nullptr;
+    if (target == nullptr || !target->wide) {
+        ExecDraw2DCore(primitive, vertices, binding, state);
+        return;
+    }
+    const Place place = PlaceOf(*target);
+    const float left = -place.ox / place.sx, right = (target->info.pixel_width - place.ox) / place.sx;
+    const float width = static_cast<float>(target->info.width), height = static_cast<float>(target->info.height);
+    VglTexture *texture = binding.texture == kNullTexture ? nullptr : Resolve(binding.texture);
+    // An image of the frame shows its own sides and untextured spans are solid: both are flanked. A
+    // still or backdrop covering the whole frame is stretched to the picture instead. Other frame
+    // images (smaller copies that hold only the frame) are left as they are.
+    const bool flank = binding.texture == kNullTexture || (texture != nullptr && texture->wide);
+    const bool stretch = texture != nullptr && !texture->wide && !texture->info.frame_target;
+    static thread_local std::vector<Vertex2D> stretched, flanks;
+    stretched.clear();
+    flanks.clear();
+    bool any_stretched = false;
+    for (size_t first = 0; first + 4 <= vertices.size(); first += 4) {
+        Corners q;
+        if (!AxisAligned(&vertices[first], q)) continue;
+        if (stretch && q.x[0] <= 0.0f && q.x[1] >= width && q.y[0] <= 0.0f && q.y[1] >= height) {
+            if (!any_stretched) stretched.assign(vertices.begin(), vertices.end());
+            any_stretched = true;
+            for (int i = 0; i < 4; i++) {
+                Vertex2D &v = stretched[first + i];
+                v.x = left + (v.x - q.x[0]) / (q.x[1] - q.x[0]) * (right - left);
+            }
+            continue;
+        }
+        if (!flank) continue;
+        const float xs[4] = {std::min(left, q.x[0]), q.x[0], q.x[1], std::max(right, q.x[1])};
+        for (int column : {0, 2}) {
+            const bool reaches = column == 0 ? (q.x[0] <= 0.0f && q.x[1] > 0.0f) : (q.x[1] >= width && q.x[0] < width);
+            if (!reaches || xs[column] == xs[column + 1]) continue;
+            flanks.push_back(Continue(q, xs[column], q.y[0]));
+            flanks.push_back(Continue(q, xs[column + 1], q.y[0]));
+            flanks.push_back(Continue(q, xs[column + 1], q.y[1]));
+            flanks.push_back(Continue(q, xs[column], q.y[1]));
+        }
+    }
+    if (any_stretched) {
+        g_wide_stretched++;
+        ExecDraw2DCore(primitive, stretched, binding, state);
+    } else {
+        ExecDraw2DCore(primitive, vertices, binding, state);
+    }
+    if (!flanks.empty()) {
+        g_wide_flanked++;
+        // Flanks sample past the frame's edge, where a repeating texture would wrap in its far side.
+        TextureBinding clamped = binding;
+        clamped.wrap_u = Wrap::Clamp;
+        clamped.wrap_v = Wrap::Clamp;
+        ExecDraw2DCore(Primitive::Quads, flanks, clamped, state);
     }
 }
 bool DepthPlanesAvailable() { return false; }
@@ -2170,14 +2377,15 @@ bool          VitaTickShown() { return g_shadows_on && (!g_worker_on || g_tick_s
 void          SetRenderTarget(TextureHandle target) { g_api_target = target; }
 TextureHandle CurrentRenderTarget() { return g_api_target; }
 
+// The target's own pixels: an image of the frame holds the frame in the middle of a wider picture.
 LogicalMapping GetLogicalMapping(TextureHandle target) {
-    if (target == kMainTarget || target == kPreviousFrame) {
-        // The 4:3 logical frame letterboxed in the Vita's 960x544 screen.
-        return {FrameScale(), FrameScale(), FrameOffsetX(), 0.0f, kScreenWidth, kScreenHeight};
-    }
     auto info = GetTextureInfo(target);
-    float scale = S().render_scale;
-    return {scale, scale, 0.0f, 0.0f, info ? info->pixel_width : 0u, info ? info->pixel_height : 0u};
+    if (!info) {
+        float scale = S().render_scale;
+        return {scale, scale, 0.0f, 0.0f, 0u, 0u};
+    }
+    const Place place = PlaceOf(*info, WideInfo(*info));
+    return {place.sx, place.sy, place.ox, 0.0f, info->pixel_width, info->pixel_height};
 }
 
 bool CanCopyMainDepth(TextureHandle) { return false; }
@@ -2185,7 +2393,14 @@ bool CopyMainDepthToTarget(const LogicalRect &) { return false; }
 LogicalMapping GetUiMapping(TextureHandle target) { return GetLogicalMapping(target); }
 void     SetUiAnchor(const UiAnchor &anchor) { S().anchor = anchor; }
 UiAnchor CurrentUiAnchor() { return S().anchor; }
-LogicalRect VisibleLogicalRect(TextureHandle) { return LogicalFrame(); }
+// Wide: an image of the frame shows all its picture; 4:3 and everything else, the logical frame.
+LogicalRect VisibleLogicalRect(TextureHandle target) {
+    if (!g_wide) return LogicalFrame();
+    auto info = GetTextureInfo(target);
+    if (!info || !WideInfo(*info)) return LogicalFrame();
+    const Place place = PlaceOf(*info, true);
+    return {-place.ox / place.sx, 0.0f, info->pixel_width / place.sx, S().config.logical_height};
+}
 
 void ExecClear(bool clear_color, const uint8_t color[4], bool clear_depth, float depth, const LogicalRect *rect) {
     if (!S().ready) {
@@ -2196,11 +2411,7 @@ void ExecClear(bool clear_color, const uint8_t color[4], bool clear_depth, float
         return;
     }
     if (rect != nullptr && std::isfinite(rect->w) && std::isfinite(rect->h)) {
-        const float sx = S().target_sx, sy = S().target_sy;
-        int x = static_cast<int>(rect->x * sx), y = static_cast<int>(rect->y * sy);
-        int w = static_cast<int>(std::ceil(rect->w * sx)), h = static_cast<int>(std::ceil(rect->h * sy));
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(x, y, std::max(0, w), std::max(0, h));
+        ScissorLogical(*rect, true);
     } else {
         glDisable(GL_SCISSOR_TEST);
     }
@@ -2227,10 +2438,7 @@ void ExecClearStencil(uint8_t value, const LogicalRect *rect) {
     if (!BindCurrentTarget()) return;
     KeepDepthNow();
     if (rect != nullptr && std::isfinite(rect->w) && std::isfinite(rect->h)) {
-        const float sx = S().target_sx, sy = S().target_sy;
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(static_cast<int>(rect->x * sx), static_cast<int>(rect->y * sy), static_cast<int>(std::ceil(rect->w * sx)),
-                  static_cast<int>(std::ceil(rect->h * sy)));
+        ScissorLogical(*rect, true);
     } else {
         glDisable(GL_SCISSOR_TEST);
     }
@@ -2260,8 +2468,37 @@ bool ExecBlit(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    DrawTexturedQuad(dst_rect.x, dst_rect.y, dst_rect.w, dst_rect.h, src_rect.x, src_rect.y, src_rect.w, src_rect.h,
-                     static_cast<float>(from->info.width), static_cast<float>(from->info.height));
+    // In pixels: logical rects through each image's place; a copy that covers both images' frames
+    // runs edge to edge when both show past their frames, so the sides come along.
+    const Place pf = PlaceOf(*from), pt = PlaceOf(*to);
+    const float fw = static_cast<float>(std::max(1u, from->info.pixel_width)), fh = static_cast<float>(std::max(1u, from->info.pixel_height));
+    float sx0 = src_rect.x * pf.sx + pf.ox, sx1 = (src_rect.x + src_rect.w) * pf.sx + pf.ox;
+    float dx0 = dst_rect.x * pt.sx + pt.ox, dx1 = (dst_rect.x + dst_rect.w) * pt.sx + pt.ox;
+    const float sy0 = src_rect.y * pf.sy, sy1 = (src_rect.y + src_rect.h) * pf.sy;
+    const float dy0 = dst_rect.y * pt.sy, dy1 = (dst_rect.y + dst_rect.h) * pt.sy;
+    auto covers = [](int32_t start, int32_t length, uint32_t frame) {
+        return std::min(start, start + length) <= 0 && std::max(start, start + length) >= static_cast<int32_t>(frame);
+    };
+    if (from->wide && to->wide && covers(src_rect.x, src_rect.w, from->info.width) &&
+        covers(dst_rect.x, dst_rect.w, to->info.width)) {
+        (src_rect.w < 0 ? sx1 : sx0) = 0.0f;
+        (src_rect.w < 0 ? sx0 : sx1) = fw;
+        (dst_rect.w < 0 ? dx1 : dx0) = 0.0f;
+        (dst_rect.w < 0 ? dx0 : dx1) = static_cast<float>(to->info.pixel_width);
+    }
+    const float save_sx = S().target_sx, save_sy = S().target_sy;
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glOrtho(0, to->info.pixel_width, 0, to->info.pixel_height, 0, -1);
+    glMatrixMode(GL_MODELVIEW);
+    S().target_sx = S().target_sy = 1.0f;
+    DrawTexturedQuad(dx0, dy0, dx1 - dx0, dy1 - dy0, sx0 / fw, sy0 / fh, (sx1 - sx0) / fw, (sy1 - sy0) / fh, 1, 1);
+    S().target_sx = save_sx;
+    S().target_sy = save_sy;
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
     return true;
 }
 bool ExecSnapshot(TextureHandle dst) {
@@ -2632,7 +2869,7 @@ void BeginRecording(RecordingKind kind) {
     if (kind == RecordingKind::Game) {
         S().prof_record_start = sceKernelGetProcessTimeWide();
         if (g_last_begin_us != 0) g_tick_wall_us += S().prof_record_start - g_last_begin_us;
-        static unsigned long long last_logic[10] = {};
+        static unsigned long long last_logic[12] = {};
         const uint64_t gap = g_last_begin_us != 0 ? S().prof_record_start - g_last_begin_us : 0;
         if (gap > 45000) {
             std::fprintf(stderr, "hitch: a game tick took %.1f ms (town loop %.1f, town draw %.1f, move %.1f, recording %.1f; waited for the GL thread %.1f ms; %llu KB uploaded, %llu textures/targets made)\n",
@@ -2640,7 +2877,7 @@ void BeginRecording(RecordingKind kind) {
                          (g_logic_us[1] >= last_logic[1] ? g_logic_us[1] - last_logic[1] : g_logic_us[1]) / 1000.0, (g_logic_us[8] >= last_logic[8] ? g_logic_us[8] - last_logic[8] : g_logic_us[8]) / 1000.0, g_tick_drain_us / 1000.0,
                          g_tick_upload_bytes / 1024, g_tick_creates);
         }
-        for (int i = 0; i < 10; i++) last_logic[i] = g_logic_us[i];
+        for (int i = 0; i < 12; i++) last_logic[i] = g_logic_us[i];
         g_tick_drain_us = g_tick_upload_bytes = g_tick_creates = 0;
         g_last_begin_us = S().prof_record_start;
     }
@@ -2757,6 +2994,16 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 std::fprintf(stderr, "gfx: shadows now %s (tick %d)\n", g_shadows_on ? "on" : "off", g_canonical_renders);
             }
             winding_was_down = winding_down;
+            static bool aspect_was_down = false;
+            const unsigned aspect = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_RIGHT;
+            const bool aspect_down = (pad.buttons & aspect) == aspect;
+            if (aspect_down && !aspect_was_down) {
+                g_wide = !g_wide;
+                SaveAspectSetting();
+                S().bound_fbo = ~0u;
+                std::fprintf(stderr, "gfx: picture now %s (tick %d)\n", g_wide ? "wide" : "4:3", g_canonical_renders);
+            }
+            aspect_was_down = aspect_down;
             if (false && g_canonical_renders % 900 == 0) { // was a hitch every ~30 s: L + R + Select instead
                 DumpTarget(Resolve(kMainTarget), "shot_latest");
                 BindTarget(Resolve(kMainTarget));

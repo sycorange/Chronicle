@@ -78,7 +78,7 @@ void MemoryLogger() {
     if (log == nullptr) {
         return;
     }
-    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v87: shadows on/off with L+R+Left). Newlib heap: %d MB.\n",
+    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v89: wide picture). Newlib heap: %d MB.\n",
                  _newlib_heap_size_user / (1024 * 1024));
     unsigned seconds = 0;
     while (g_running.load()) {
@@ -135,7 +135,7 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
     setenv("DC_PNG_CACHE", "0", 0);
     // Load timing in the log, to find what makes area changes slow.
     setenv("DC_PERF_TRANSITIONS", "1", 0);
-    setenv("DC_PERF_LOAD", "1", 0);
+    setenv("DC_PERF_GAME_PHASES", "1", 0); // shadow volume and town draw timing
 
     // The engine's paths treat "ux0:..." as relative and prefix the working directory (app0:), so
     // the game runs inside kRoot and names its folders relative to it.
