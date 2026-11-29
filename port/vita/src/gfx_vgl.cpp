@@ -98,6 +98,10 @@ static void SaveAspectSetting() {
     }
 }
 static int g_volume_offset = 0;
+// Snapshots of the main image: copied, or reused because the main image has not changed since but
+// for draws that sample the copy (a run of sprites over the frame); and the main depth's last user.
+static unsigned long long g_snap_copied = 0, g_snap_reused = 0, g_depth_dropped = 0;
+static std::map<std::string, unsigned long long> g_snap_names;
 static unsigned long long g_batched_draws = 0, g_batch_flushes = 0;
 static unsigned long long g_draws_discard = 0, g_draws_plain = 0;
 
@@ -579,6 +583,18 @@ void PresentImage(VglTexture *image) {
         g_batched_draws = g_batch_flushes = 0;
         g_draws_discard = g_draws_plain = 0;
         g_hoisted = 0;
+        {
+            std::string names;
+            for (const auto &[name, n] : g_snap_names) {
+                char part[96];
+                std::snprintf(part, sizeof part, " %s %.1f", name.c_str(), n / 300.0);
+                names += part;
+            }
+            std::fprintf(stderr, "prof:   snapshots a present: %.1f copied, %.1f reused (copied into:%s); main depth let go early %.1f\n",
+                         g_snap_copied / 300.0, g_snap_reused / 300.0, names.c_str(), g_depth_dropped / 300.0);
+            g_snap_copied = g_snap_reused = g_depth_dropped = 0;
+            g_snap_names.clear();
+        }
 
         if (g_exp_mode == 4) {
             for (TextureHandle h : S().canonical) {
@@ -2562,10 +2578,26 @@ bool ExecBlit(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect
     glMatrixMode(GL_MODELVIEW);
     return true;
 }
+// Snapshot targets whose copy still matches the main image (only while running a list).
+std::vector<TextureHandle> g_snap_fresh;
+bool                       g_snap_tracking = false;
+
+
 bool ExecSnapshot(TextureHandle dst) {
     VglTexture *to = Resolve(dst);
     if (to == nullptr) {
         return false;
+    }
+    if (g_snap_tracking) {
+        if (std::find(g_snap_fresh.begin(), g_snap_fresh.end(), dst) != g_snap_fresh.end()) {
+            g_snap_reused++;
+            return true;
+        }
+        g_snap_fresh.push_back(dst);
+        g_snap_copied++;
+        std::string name = "?";
+        for (const auto &[n, h] : S().named) if (h == dst) { name = n; break; }
+        g_snap_names[name]++;
     }
     const int32_t w = static_cast<int32_t>(S().config.logical_width), h = static_cast<int32_t>(S().config.logical_height);
     return ExecBlit(kMainTarget, {0, 0, w, h}, dst,
@@ -2692,8 +2724,46 @@ std::vector<uint8_t> PlanHoist(const Commands &commands) {
     return hoist;
 }
 
+void NoteMainWrite(const Command &c) {
+    if (!g_snap_tracking || g_snap_fresh.empty()) return;
+    bool writes_main = false;
+    switch (c.kind) {
+        case Command::Kind::Draw:
+        case Command::Kind::Mesh:
+        case Command::Kind::Clear: writes_main = c.target == kMainTarget; break;
+        case Command::Kind::Blit: writes_main = c.dst == kMainTarget; break;
+        default: break;
+    }
+    if (!writes_main) return;
+    if (c.kind == Command::Kind::Draw &&
+        std::find(g_snap_fresh.begin(), g_snap_fresh.end(), c.binding.texture) != g_snap_fresh.end()) return;
+    g_snap_fresh.clear();
+}
+
+// Whether a command needs the main depth (and stencil): one drawn into the main image or a target
+// sharing its depth that tests or writes depth or stencil.
+bool NeedsMainDepth(const Command &c) {
+    if (c.kind != Command::Kind::Mesh && c.kind != Command::Kind::Draw) return false;
+    if (c.target != kMainTarget) {
+        auto found = S().textures.find(c.target);
+        if (found == S().textures.end() || !found->second.info.shares_main_depth) return false;
+    }
+    if (c.kind == Command::Kind::Mesh) return true;
+    return c.state.depth_test != DepthTest::Always || c.state.depth_write || c.state.stencil_test;
+}
+
+// Past the main depth's last user the main image stops storing and loading it at each target switch.
+void LetGoOfMainDepth() {
+    VglTexture *main = Resolve(kMainTarget);
+    if (main == nullptr || main->fbo == 0 || !main->keeps_depth) return;
+    vglSetFramebufferStoreLoadMode(main->fbo, GL_FALSE, GL_FALSE);
+    main->keeps_depth = main->loads_depth = false;
+    g_depth_dropped++;
+}
+
 void RunOne(const Command &c) {
         if (c.kind != Command::Kind::Draw) Flush2D();
+        NoteMainWrite(c);
         S().target = c.target;
         const uint64_t kind_t0 = sceKernelGetProcessTimeWide();
         switch (c.kind) {
@@ -2784,8 +2854,22 @@ void Run(const Commands &commands, bool draws_on_main_only) {
         GlLock lock(g_gl_mutex);
         Flush2D();
     }
+    size_t last_depth = commands.size();
+    if (!draws_on_main_only) {
+        GlLock lock(g_gl_mutex);
+        for (size_t i = commands.size(); i-- > 0;) {
+            if (NeedsMainDepth(commands[i])) { last_depth = i; break; }
+        }
+        g_snap_fresh.clear();
+        g_snap_tracking = true;
+    }
     for (size_t i = 0; i < commands.size(); i++) {
         const Command &c = commands[i];
+        if (!draws_on_main_only && last_depth < commands.size() && i == last_depth + 1) {
+            GlLock lock(g_gl_mutex);
+            Flush2D();
+            LetGoOfMainDepth();
+        }
         if (hoisting && hoist[i]) continue;
         if (draws_on_main_only && (c.kind != Command::Kind::Draw && c.kind != Command::Kind::Clear)) continue;
         if (draws_on_main_only && c.target != kMainTarget) continue;
@@ -2796,6 +2880,8 @@ void Run(const Commands &commands, bool draws_on_main_only) {
         RunOne(c);
     }
     GlLock lock(g_gl_mutex);
+    g_snap_tracking = false;
+    g_snap_fresh.clear();
     S().target = saved;
 }
 
