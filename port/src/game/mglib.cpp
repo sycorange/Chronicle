@@ -550,7 +550,7 @@ void MGEndFrame() {
     // drawing late ticks) instead of slowing to the frame rate.
     g_vita_next_step += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
         std::chrono::duration<double>(1.0 / ClockTickRate()));
-    if (std::chrono::steady_clock::now() - g_vita_next_step > std::chrono::milliseconds(250)) {
+    if (std::chrono::steady_clock::now() - g_vita_next_step > std::chrono::milliseconds(100)) {
         g_vita_next_step = std::chrono::steady_clock::now(); // a load or a stall: don't race to catch up
     }
     if (!mgWaitVSync) {

@@ -133,6 +133,8 @@ static bool                              g_tick_shown = true; // decided when th
 // while the GL thread is still on the last picture if that will be done by the time this one is.
 static uint64_t                          g_rec_begin_us = 0;
 static double                            g_rec_ema_us = 10000.0;
+static unsigned long long                g_late_skips = 0;
+static bool g_skipped_last = false; // the last tick's picture was left out
 static void NoteFramePresented() {
     const uint64_t start = g_frame_start_us.exchange(0);
     if (start == 0) return;
@@ -587,10 +589,11 @@ void PresentImage(VglTexture *image) {
         for (auto &slot : g_prof_slots) slot = 0;
         g_tick_wall_us = 0;
         g_vita_wait_us = 0;
-        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
+        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
         g_batched_draws = g_batch_flushes = 0;
         g_draws_discard = g_draws_plain = 0;
         g_hoisted = 0;
+        g_late_skips = 0;
         {
             std::string names;
             for (const auto &[name, n] : g_snap_names) {
@@ -3201,6 +3204,13 @@ void BeginRecording(RecordingKind kind) {
             gl_free = started != 0 && started + g_frame_ema_us.load() <= now + static_cast<uint64_t>(g_rec_ema_us) + 2000;
         }
         g_tick_shown = g_ticks_since_render + 1 >= g_cadence && gl_free;
+        // Behind the game's schedule (the last tick ended late): leave this tick's picture out, and
+        // with it the work only a drawn picture needs (shadow volumes), so the logic catches up
+        // instead of the game running in slow motion. Never two in a row.
+        if (g_vita_tick_late && !g_skipped_last) {
+            g_tick_shown = false;
+            g_late_skips++;
+        }
         g_rec_begin_us = now;
     }
     g_recording = std::make_shared<Commands>();
@@ -3237,7 +3247,7 @@ void CutCameraInterpolation() {}
 // late does its logic but neither renders nor presents, so the game keeps its speed when the Vita
 // can't draw every tick. Never two skipped ticks in a row.
 uint64_t g_last_present_us = 0;
-bool     g_skipping_tick = false, g_skipped_last = false;
+bool     g_skipping_tick = false;
 
 bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
     TraceFirst("RenderList", g_trace_render_list,
