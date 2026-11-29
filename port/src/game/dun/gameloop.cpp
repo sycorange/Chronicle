@@ -93,6 +93,20 @@
 #include "weaponeffect.hpp"
 #include "weaponelement.hpp"
 #include "wind.hpp"
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+extern "C" void VitaLogicProf(int slot, unsigned long long us);
+namespace {
+struct VitaDunScope {
+    int slot; unsigned long long t0;
+    explicit VitaDunScope(int s) : slot(s), t0(sceKernelGetProcessTimeWide()) {}
+    ~VitaDunScope() { VitaLogicProf(slot, sceKernelGetProcessTimeWide() - t0); }
+};
+}
+#define VITA_DUN(slot, stmt) do { VitaDunScope vita_dun_scope(slot); stmt; } while (0)
+#else
+#define VITA_DUN(slot, stmt) do { stmt; } while (0)
+#endif
 
 namespace dc::game {
 
@@ -1834,9 +1848,12 @@ void GameInit() {
 }
 
 int GameLoop() {
+#ifdef __vita__
+    VitaDunScope vita_loop_scope(0);
+#endif
     switch (BtGameModeFlag) {
         case BT_GAME_MODE_PLAY:
-            DunMoveChara();
+            VITA_DUN(1, DunMoveChara());
             break;
         case BT_GAME_MODE_BATTLE_MENU:
             if (BattleMenuCursor() == 0) {
@@ -1850,7 +1867,7 @@ int GameLoop() {
 
     switch (BtGameModeFlag) {
         case BT_GAME_MODE_PLAY:
-            DunMainDraw();
+            VITA_DUN(2, DunMainDraw());
             break;
         case BT_GAME_MODE_BATTLE_MENU:
             BattleMenuDraw();
@@ -2217,6 +2234,10 @@ void DunMainDraw() {
 
     TexManager.ReloadTexture(Vif1Packet, 3);
     BtTexAnime.TexAnime(3);
+    {
+#ifdef __vita__
+    VitaDunScope vita_map_scope(5);
+#endif
     NowDngMap->DrawBGModel(NowCamera__3);
     NowDngMap->DrawDummyModel(NowCamera__3);
 
@@ -2224,6 +2245,7 @@ void DunMainDraw() {
         NowDngMap->DrawMap(NowCamera__3, CharaFrame);
     } else {
         NowDngMap->DrawMapFreeStyle();
+    }
     }
 
     // Deliberately non-virtual: the map field's own draw, not an override.
@@ -2258,14 +2280,16 @@ void DunMainDraw() {
         NowDngMap->DrawAtraBoll(atra_pos);
     }
 
-    Draw_MainUnitShadow();
+#ifndef __vita__
+    Draw_MainUnitShadow(); // the Vita doesn't draw stencil shadows yet: skip building them
+#endif
 
     if (BtActStatus.player_visible != 0 && EdEventInfo.player_draw != 0) {
-        Draw_MainUnit();
+        VITA_DUN(3, Draw_MainUnit());
     }
 
     if (CMonUnitHyde == 0 && BtEventMode == 0) {
-        DrawMonstorDetail();
+        VITA_DUN(6, DrawMonstorDetail());
     }
 
     if (CharaMainHandViewFlag != 0) {

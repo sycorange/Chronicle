@@ -159,7 +159,7 @@ static int g_exp_mode = 0;
 static const char *const kExpNames[4] = {"normal", "side work first", "no copies of the main image", "side work first + no copies"};
 static unsigned long long g_hoisted = 0;
 static unsigned long long g_logic_us[10] = {};
-static const char *const kLogicNames[10] = {"edit loop", "move chara", "edit mode", "camera", "area clip", "main draw", "mouse/zoom", "after draw", "recording", "spare"};
+static const char *const kLogicNames[10] = {"loop", "move", "edit mode|dungeon draw", "camera|player draw", "area clip", "main draw|dungeon map", "mouse|monsters", "after draw", "recording", "spare"};
 extern "C" void VitaLogicProf(int slot, unsigned long long us) { if (slot >= 0 && slot < 10) g_logic_us[slot] += us; }
 static inline void UseFfp() { if (g_cur_program != 0) { glUseProgram(0); g_cur_program = 0; } }
 static inline uint64_t ProfNow() { return sceKernelGetProcessTimeWide(); }
@@ -177,6 +177,7 @@ extern "C" void chronicle_vgl_log(const char *format, ...) {
     va_start(args, format);
     std::vfprintf(stderr, format, args);
     va_end(args);
+    std::fflush(stderr); // vitaGL's errors usually come just before a crash
 }
 
 namespace gfx {
@@ -901,9 +902,14 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
         return;
     }
     GlStartWorker();
+    // The per-frame scratch pool for vertex data and uploads: 24 MB rather than vitaGL's 32 (a frame
+    // that needs more takes a temporary block).
+    vglSetCircularPoolSize(24 * 1024 * 1024);
     // 8 MB of the legacy vertex pool for client-side arrays; textures over 1 MB go to CDRAM.
     // vglInitExtended returns whether it fell back to a smaller resolution, not whether it worked.
-    if (vglInitExtended(8 * 1024 * 1024, kScreenWidth, kScreenHeight, 1 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) {
+    // 12 MB of user memory stays outside vitaGL: the GPU driver takes the memory for each new render
+    // target size from it (sceGxmCreateRenderTarget), and with 1 MB entering a dungeon failed to make one.
+    if (vglInitExtended(8 * 1024 * 1024, kScreenWidth, kScreenHeight, 12 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) {
         std::fprintf(stderr, "gfx: vitaGL fell back to a smaller resolution than 960x544\n");
     }
     // No wait for the vertical blank at a swap: the game's clock paces the ticks, and a frame that
@@ -1008,6 +1014,9 @@ TextureHandle CreateTexture(const TextureDesc &desc) {
                                        false, false, false});
     VglTexture   &texture = S().textures[handle];
     texture.indexed = desc.format == TextureFormat::Index8;
+    if (static_cast<size_t>(desc.width) * desc.height * 4 >= 4u * 1024 * 1024) {
+        std::fprintf(stderr, "gfx: big texture %ux%u (%s)\n", desc.width, desc.height, texture.indexed ? "indexed" : "rgba");
+    }
     if (texture.indexed) {
         texture.indices.assign(static_cast<size_t>(desc.width) * desc.height, 0);
     }

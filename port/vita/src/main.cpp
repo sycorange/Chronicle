@@ -35,7 +35,7 @@
 // ~35 MB (the PS2's 26 MB GlobalDataBuffer among them), so 240 MB keeps the total well inside the
 // ~365 MB extended-memory budget with room for stacks, SDL and the kernel's own use.
 extern "C" {
-__attribute__((used)) int          _newlib_heap_size_user = 290 * 1024 * 1024;
+__attribute__((used)) int          _newlib_heap_size_user = 270 * 1024 * 1024;
 }
 
 namespace dc::platform {
@@ -78,7 +78,7 @@ void MemoryLogger() {
     if (log == nullptr) {
         return;
     }
-    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v68: quieter logging, no periodic screenshots). Newlib heap: %d MB.\n",
+    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v71: dungeon profiling, no dungeon shadow work). Newlib heap: %d MB.\n",
                  _newlib_heap_size_user / (1024 * 1024));
     unsigned seconds = 0;
     while (g_running.load()) {
