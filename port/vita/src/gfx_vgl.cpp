@@ -386,6 +386,64 @@ bool BindTarget(VglTexture *texture);
 
 void OpenFrameIfNeeded() {}
 
+// --- GPU profile (L + R + Down: 300 pictures) ---------------------------------------------------------
+// At every switch of render target the GPU is made to finish the scene so far (glFinish), and the time
+// since the last switch goes to the target that scene drew into: what each pass costs, the GPU's work
+// and the GL thread's issuing together. Slows the game while it runs.
+int g_gpuprof_left = 0, g_gpuprof_pictures = 0;
+struct GpuProfSeg {
+    unsigned long long us = 0, n = 0;
+};
+std::map<std::string, GpuProfSeg> g_gpuprof;
+std::string                      g_gpuprof_label;
+unsigned long long               g_gpuprof_mark = 0;
+
+std::string TargetLabel(const VglTexture *texture) {
+    if (texture == nullptr) return "?";
+    for (int i = 0; i < 2; i++) {
+        auto found = S().textures.find(S().canonical[i]);
+        if (found != S().textures.end() && &found->second == texture) return "main";
+    }
+    if (auto found = S().textures.find(S().display); found != S().textures.end() && &found->second == texture) return "display";
+    for (const auto &[name, handle] : S().named) {
+        auto found = S().textures.find(handle);
+        if (found != S().textures.end() && &found->second == texture) return name;
+    }
+    char text[48];
+    std::snprintf(text, sizeof text, "target %ux%u", texture->info.width, texture->info.height);
+    return text;
+}
+
+// Ends the current target's scene, waits for the GPU, and starts timing the next.
+void GpuProfMark(const std::string &next) {
+    if (g_gpuprof_left <= 0) return;
+    glFinish();
+    const unsigned long long now = sceKernelGetProcessTimeWide();
+    if (!g_gpuprof_label.empty() && g_gpuprof_mark != 0) {
+        GpuProfSeg &seg = g_gpuprof[g_gpuprof_label];
+        seg.us += now - g_gpuprof_mark;
+        seg.n++;
+    }
+    g_gpuprof_label = next;
+    g_gpuprof_mark = now;
+}
+
+void GpuProfReport() {
+    const double pictures = std::max(1, g_gpuprof_pictures);
+    std::vector<std::pair<std::string, GpuProfSeg>> order(g_gpuprof.begin(), g_gpuprof.end());
+    std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.second.us > b.second.us; });
+    double total = 0;
+    for (const auto &[name, seg] : order) total += seg.us;
+    std::fprintf(stderr, "gpuprof: %d pictures, %.1f ms a picture in all (GPU and issuing, serialised):\n", g_gpuprof_pictures,
+                 total / 1000.0 / pictures);
+    for (const auto &[name, seg] : order) {
+        std::fprintf(stderr, "gpuprof:   %7.2f ms  x%4.1f  %s\n", seg.us / 1000.0 / pictures, seg.n / pictures, name.c_str());
+    }
+    g_gpuprof.clear();
+    g_gpuprof_label.clear();
+    g_gpuprof_mark = 0;
+}
+
 // A new tick image: the last one becomes kPreviousFrame.
 void StartTickImage() {
     S().current ^= 1;
@@ -465,6 +523,7 @@ void PresentImage(VglTexture *image) {
     }
     DrawImageToScreen(image);
     vglSwapBuffers(GL_FALSE);
+    if (g_gpuprof_left > 0) GpuProfMark("");
     DeleteDoomedTargets();
     S().bound_fbo = ~0u;
     if (S().frames % 60 == 0) { // vitaGL's allocator is not safe to query from another thread
@@ -695,6 +754,7 @@ bool BindTarget(VglTexture *texture) {
         vglSetFramebufferStoreLoadMode(texture->fbo, GL_TRUE, GL_TRUE);
         texture->loads_depth = true;
     }
+    if (g_gpuprof_left > 0) GpuProfMark(TargetLabel(texture));
     glBindFramebuffer(GL_FRAMEBUFFER, texture->fbo);
     S().prof_fbo_binds++;
     glViewport(0, 0, texture->info.pixel_width, texture->info.pixel_height);
@@ -755,6 +815,7 @@ void DrawTexturedQuad(float dx, float dy, float dw, float dh, float sx, float sy
 
 // An image the size of the letterboxed frame, onto the screen.
 void DrawImageToScreen(VglTexture *image) {
+    if (g_gpuprof_left > 0) GpuProfMark("present (screen copy and swap)");
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     S().bound_fbo = 0;
     glViewport(0, 0, kScreenWidth, kScreenHeight);
@@ -3004,6 +3065,19 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 std::fprintf(stderr, "gfx: picture now %s (tick %d)\n", g_wide ? "wide" : "4:3", g_canonical_renders);
             }
             aspect_was_down = aspect_down;
+            static bool prof_was_down = false;
+            const unsigned prof_combo = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_DOWN;
+            const bool prof_down = (pad.buttons & prof_combo) == prof_combo;
+            if (prof_down && !prof_was_down && g_gpuprof_left <= 0) {
+                g_gpuprof_left = 300;
+                g_gpuprof_pictures = 0;
+                std::fprintf(stderr, "gpuprof: start (tick %d, picture %s, shadows %s)\n", g_canonical_renders,
+                             g_wide ? "wide" : "4:3", g_shadows_on ? "on" : "off");
+            } else if (g_gpuprof_left > 0) {
+                g_gpuprof_pictures++;
+                if (--g_gpuprof_left == 0) GpuProfReport();
+            }
+            prof_was_down = prof_down;
             if (false && g_canonical_renders % 900 == 0) { // was a hitch every ~30 s: L + R + Select instead
                 DumpTarget(Resolve(kMainTarget), "shot_latest");
                 BindTarget(Resolve(kMainTarget));
