@@ -2717,8 +2717,53 @@ void RunOne(const Command &c) {
         if (kind >= 0 && kind < 6) { g_kind_us[kind] += sceKernelGetProcessTimeWide() - kind_t0; g_kind_n[kind]++; }
 }
 
+// --- Experiments (L + R + Up cycles): leave out one costly part of the picture to see what it costs ------
+std::atomic<int> g_experiment{0};
+constexpr int    kExperiments = 5;
+const char *const kExperimentNames[kExperiments] = {"everything drawn", "no water reflections", "no depth of field",
+                                                    "no alpha-tested meshes (trees, fences, grass)",
+                                                    "no water reflections and no depth of field"};
+std::unordered_map<TextureHandle, int> g_experiment_class; // 1 water, 2 depth of field
+
+void ClassifyExperimentTargets() {
+    g_experiment_class.clear();
+    for (const auto &[name, handle] : S().named) {
+        if (name.rfind("water", 0) == 0) g_experiment_class[handle] = 1;
+        else if (name.rfind("dof", 0) == 0) g_experiment_class[handle] = 2;
+    }
+}
+int ExperimentClass(TextureHandle handle) {
+    auto found = g_experiment_class.find(handle);
+    return found == g_experiment_class.end() ? 0 : found->second;
+}
+bool ExperimentSkips(const Command &c) {
+    const int e = g_experiment;
+    if (e == 0) return false;
+    if (e == 3) {
+        const DrawState &st = c.state;
+        return c.kind == Command::Kind::Mesh && st.alpha_test && st.alpha_func != AlphaFunc::Always &&
+               !(st.alpha_func == AlphaFunc::GEqual && st.alpha_ref == 0);
+    }
+    auto hit = [&](TextureHandle h) {
+        const int k = ExperimentClass(h);
+        return k != 0 && (e == 4 || k == e);
+    };
+    switch (c.kind) {
+        case Command::Kind::Draw:
+        case Command::Kind::Mesh: return hit(c.target) || hit(c.binding.texture);
+        case Command::Kind::Clear: return hit(c.target);
+        case Command::Kind::Blit: return hit(c.src) || hit(c.dst);
+        case Command::Kind::Snapshot: return hit(c.dst);
+        default: return false;
+    }
+}
+
 void Run(const Commands &commands, bool draws_on_main_only) {
     TextureHandle saved;
+    if (g_experiment != 0) {
+        GlLock lock(g_gl_mutex);
+        ClassifyExperimentTargets();
+    }
     {
         GlLock lock(g_gl_mutex);
         saved = S().target;
@@ -2734,7 +2779,7 @@ void Run(const Commands &commands, bool draws_on_main_only) {
     if (hoisting) {
         hoist = PlanHoist(commands);
         for (size_t i = 0; i < commands.size(); i++) {
-            if (hoist[i]) { GlLock lock(g_gl_mutex); RunOne(commands[i]); g_hoisted++; }
+            if (hoist[i] && !(g_experiment != 0 && ExperimentSkips(commands[i]))) { GlLock lock(g_gl_mutex); RunOne(commands[i]); g_hoisted++; }
         }
         GlLock lock(g_gl_mutex);
         Flush2D();
@@ -2744,6 +2789,7 @@ void Run(const Commands &commands, bool draws_on_main_only) {
         if (hoisting && hoist[i]) continue;
         if (draws_on_main_only && (c.kind != Command::Kind::Draw && c.kind != Command::Kind::Clear)) continue;
         if (draws_on_main_only && c.target != kMainTarget) continue;
+        if (g_experiment != 0 && ExperimentSkips(c)) continue;
         if (skip_main_reads && (c.kind == Command::Kind::Snapshot ||
                                 (c.kind == Command::Kind::Blit && (c.src == kMainTarget || c.src == kPreviousFrame)))) continue;
         GlLock lock(g_gl_mutex);
@@ -3078,6 +3124,29 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 if (--g_gpuprof_left == 0) GpuProfReport();
             }
             prof_was_down = prof_down;
+            // Experiments: L + R + Up cycles; every 2 s the pictures a second under the one running.
+            static bool exp_was_down = false;
+            static unsigned long long exp_window = 0;
+            static int exp_pictures = 0;
+            const unsigned exp_combo = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_UP;
+            const bool exp_down = (pad.buttons & exp_combo) == exp_combo;
+            const unsigned long long exp_now = sceKernelGetProcessTimeWide();
+            if (exp_down && !exp_was_down) {
+                g_experiment = (g_experiment + 1) % kExperiments;
+                std::fprintf(stderr, "experiment: now %d, %s (tick %d)\n", g_experiment.load(), kExperimentNames[g_experiment],
+                             g_canonical_renders);
+                exp_window = exp_now;
+                exp_pictures = 0;
+            }
+            exp_was_down = exp_down;
+            exp_pictures++;
+            if (exp_window == 0) exp_window = exp_now;
+            if (exp_now - exp_window >= 2000000) {
+                std::fprintf(stderr, "experiment %d (%s): %.1f pictures a second\n", g_experiment.load(),
+                             kExperimentNames[g_experiment], exp_pictures * 1e6 / (exp_now - exp_window));
+                exp_window = exp_now;
+                exp_pictures = 0;
+            }
             if (false && g_canonical_renders % 900 == 0) { // was a hitch every ~30 s: L + R + Select instead
                 DumpTarget(Resolve(kMainTarget), "shot_latest");
                 BindTarget(Resolve(kMainTarget));
