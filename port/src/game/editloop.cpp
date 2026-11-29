@@ -90,7 +90,7 @@
 #include "wind.hpp"
 
 #ifdef __vita__
-namespace gfx { bool VitaTickShown(); bool VitaTickDrawn(); }
+namespace gfx { bool VitaTickShown(); bool VitaTickDrawn(); bool VitaPerfMode(); }
 #endif
 
 namespace dc::game {
@@ -2393,8 +2393,10 @@ void EditMainDraw() {
         // tick throws away. Animation and the rest still advance.
 #ifdef __vita__
         const bool picture = gfx::VitaTickDrawn();
+        const bool perf = gfx::VitaPerfMode(); // performance mode: no depth of field
 #else
         const bool picture = true;
+        const bool perf = false;
 #endif
         EdDrawOffMapShadow = EdEventInfo.suppress_shadows;
 #ifdef __vita__
@@ -2498,7 +2500,7 @@ void EditMainDraw() {
             pEditGround->DrawRipple(0x15);
             draw_trace.Finish(GameDrawPhase::Water, water_start);
 
-            if (depth_of_field != 0 && picture) {
+            if (depth_of_field != 0 && picture && !perf) {
                 const auto far_dof_start = draw_trace.Start();
                 int        dof_level = 2;
 

@@ -94,6 +94,25 @@ static void LoadAspectSetting() {
     }
     std::fprintf(stderr, "gfx: picture %s (L + R + Right switches)\n", g_wide ? "wide" : "4:3");
 }
+// Performance mode: no depth-of-field blur in town and the water drawn in one pass from the game's
+// own copy of the frame instead of the three-pass refraction. L + R + Up switches; kept in perf.txt.
+static std::atomic<bool> g_perf_mode{true};
+static const char *const kPerfFile = "ux0:data/chronicle/perf.txt";
+static void LoadPerfSetting() {
+    if (std::FILE *file = std::fopen(kPerfFile, "r")) {
+        char text[8] = {};
+        std::fgets(text, sizeof text, file);
+        std::fclose(file);
+        g_perf_mode = text[0] != '0';
+    }
+    std::fprintf(stderr, "gfx: performance mode %s (L + R + Up switches)\n", g_perf_mode ? "on" : "off");
+}
+static void SavePerfSetting() {
+    if (std::FILE *file = std::fopen(kPerfFile, "w")) {
+        std::fputs(g_perf_mode ? "1\n" : "0\n", file);
+        std::fclose(file);
+    }
+}
 static void SaveAspectSetting() {
     if (std::FILE *file = std::fopen(kAspectFile, "w")) {
         std::fputs(g_wide ? "wide\n" : "4:3\n", file);
@@ -630,7 +649,7 @@ void PresentImage(VglTexture *image) {
         for (auto &slot : g_prof_slots) slot = 0;
         g_tick_wall_us = 0;
         g_vita_wait_us = 0;
-        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up; resolution %.0f%%, GPU tail %.1f ms); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_dyn_wanted.load() * 100.0, g_tail_ema_us / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
+        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up; resolution %.0f%%, GPU tail %.1f ms; performance mode %d); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_dyn_wanted.load() * 100.0, g_tail_ema_us / 1000.0, g_perf_mode ? 1 : 0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
         g_batched_draws = g_batch_flushes = 0;
         g_draws_discard = g_draws_plain = 0;
         g_hoisted = 0;
@@ -1270,6 +1289,7 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     g_worker_on = true;
     LoadShadowsSetting();
     LoadAspectSetting();
+    LoadPerfSetting();
 }
 
 RendererFeatures ActiveRendererFeatures() { return {0, true, true, true, true, false, false}; }
@@ -2554,6 +2574,7 @@ LogicalRect LogicalFrame(TextureHandle) { return LogicalFrame(); }
 bool          VitaTickShown() { return g_shadows_on && (!g_worker_on || g_tick_shown); }
 // Whether this tick's picture will be drawn at all (its recording is dropped otherwise).
 bool          VitaTickDrawn() { return !g_worker_on || g_tick_shown; }
+bool          VitaPerfMode() { return g_perf_mode; }
 void          SetRenderTarget(TextureHandle target) { g_api_target = target; }
 TextureHandle CurrentRenderTarget() { return g_api_target; }
 
@@ -3433,9 +3454,9 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
             const bool exp_down = (pad.buttons & exp_combo) == exp_combo;
             const unsigned long long exp_now = sceKernelGetProcessTimeWide();
             if (exp_down && !exp_was_down) {
-                g_experiment = (g_experiment + 1) % kExperiments;
-                std::fprintf(stderr, "experiment: now %d, %s (tick %d)\n", g_experiment.load(), kExperimentNames[g_experiment],
-                             g_canonical_renders);
+                g_perf_mode = !g_perf_mode;
+                SavePerfSetting();
+                std::fprintf(stderr, "gfx: performance mode now %s (tick %d)\n", g_perf_mode ? "on" : "off", g_canonical_renders);
                 exp_window = exp_now;
                 exp_pictures = 0;
             }
@@ -3443,7 +3464,7 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
             exp_pictures++;
             if (exp_window == 0) exp_window = exp_now;
             if (exp_now - exp_window >= 2000000) {
-                std::fprintf(stderr, "experiment %d (%s): %.1f pictures a second\n", g_experiment.load(),
+                if (false) std::fprintf(stderr, "experiment %d (%s): %.1f pictures a second\n", g_experiment.load(),
                              kExperimentNames[g_experiment], exp_pictures * 1e6 / (exp_now - exp_window));
                 exp_window = exp_now;
                 exp_pictures = 0;
