@@ -31,6 +31,14 @@ extern "C" void vglSetFramebufferStoreLoadMode(GLuint id, GLboolean store, GLboo
 #include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <atomic>
+#include <cstdint>
+#include <psp2/kernel/threadmgr.h>
+#include <pthread.h>
 
 namespace dc::platform {
 volatile unsigned g_vgl_free[3] = {0, 0, 0};
@@ -45,6 +53,106 @@ static unsigned long long g_tick_wall_us = 0, g_last_begin_us = 0;
 static unsigned long long g_prof_slots[8] = {};
 static unsigned long long g_sub_us[8] = {}, g_d2_verts = 0;
 static GLuint g_cur_program = 0;
+static unsigned long long g_draws_discard = 0, g_draws_plain = 0;
+
+// --- The GL thread ---------------------------------------------------------------------------------
+// The tick's render and present run on a second core while the game works out the next tick. All GL
+// work is serialised by g_gl_mutex: the GL thread holds it one command at a time, the game thread's
+// own calls (textures, meshes) take it too, so they slot in between commands.
+static std::recursive_mutex g_gl_mutex;
+using GlLock = std::lock_guard<std::recursive_mutex>;
+static std::mutex                        g_q_mutex;
+static std::condition_variable           g_q_cv, g_q_done;
+static std::deque<std::function<void()>> g_queue;
+static int                               g_q_pending = 0;
+static std::atomic<int>                  g_canonical_inflight{0};
+// Even pacing: how long the GL thread takes for a picture, start of the render to the end of its
+// present (the GPU included), smoothed; pictures are drawn every N ticks with N from that, so they
+// come at a steady rhythm rather than 2, 3, 2, 3 ticks apart.
+static std::atomic<uint64_t>             g_frame_start_us{0};
+static std::atomic<uint32_t>             g_frame_ema_us{16000};
+static std::atomic<uint32_t>             g_frame_render_us{0};
+static int                               g_ticks_since_render = 0;
+static int                               g_cadence = 1;
+static void NoteFramePresented() {
+    const uint64_t start = g_frame_start_us.exchange(0);
+    if (start == 0) return;
+    const double took = static_cast<double>(sceKernelGetProcessTimeWide() - start);
+    if (took > 70000) {
+        std::fprintf(stderr, "hitch: a picture took %.1f ms on the GL thread (render %.1f ms, the rest present and GPU)\n",
+                     took / 1000.0, g_frame_render_us.load() / 1000.0);
+    }
+    const double ema = g_frame_ema_us.load();
+    g_frame_ema_us.store(static_cast<uint32_t>(ema + (took - ema) * 0.05));
+}
+static bool                              g_worker_on = false;
+static unsigned long long                g_busy_skips = 0;
+
+static void *GlWorkerMain(void *) {
+    sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_1); // 0: this thread
+    for (;;) {
+        std::function<void()> job;
+        {
+            std::unique_lock lock(g_q_mutex);
+            g_q_cv.wait(lock, [] { return !g_queue.empty(); });
+            job = std::move(g_queue.front());
+            g_queue.pop_front();
+        }
+        job();
+        {
+            std::lock_guard lock(g_q_mutex);
+            g_q_pending--;
+        }
+        g_q_done.notify_all();
+    }
+    return nullptr;
+}
+static void GlStartWorker() {
+    // A pthread, not a bare kernel thread: std::mutex and condition_variable need pthread's thread data.
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+    pthread_t thread;
+    int r = pthread_create(&thread, &attr, GlWorkerMain, nullptr);
+    pthread_attr_destroy(&attr);
+    if (r != 0) {
+        std::fprintf(stderr, "gfx: no GL thread (%d): rendering on the game thread\n", r);
+        return;
+    }
+    sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_0);
+    std::fprintf(stderr, "gfx: GL thread started\n");
+}
+static void GlEnqueue(std::function<void()> job) {
+    if (!g_worker_on) {
+        GlLock lock(g_gl_mutex);
+        job();
+        return;
+    }
+    {
+        std::lock_guard lock(g_q_mutex);
+        g_queue.push_back(std::move(job));
+        g_q_pending++;
+    }
+    g_q_cv.notify_one();
+}
+static bool GlBusy() {
+    std::lock_guard lock(g_q_mutex);
+    return g_q_pending > 0;
+}
+// Hitch hunting: what a slow tick spent its time on.
+static unsigned long long g_tick_drain_us = 0, g_tick_upload_bytes = 0, g_tick_creates = 0;
+static void GlDrain() {
+    if (!g_worker_on) return;
+    const uint64_t t0 = sceKernelGetProcessTimeWide();
+    std::unique_lock lock(g_q_mutex);
+    g_q_done.wait(lock, [] { return g_q_pending == 0; });
+    g_tick_drain_us += sceKernelGetProcessTimeWide() - t0;
+}
+// The game thread's render target (SetRenderTarget); S().target is the one being drawn into.
+static gfx::TextureHandle g_api_target = gfx::kMainTarget;
+// The game thread's own view of what exists, so its frequent questions don't wait on the GL thread.
+static std::unordered_map<gfx::TextureHandle, gfx::TextureInfo> g_game_info;
+static std::unordered_map<uint64_t, bool>                       g_game_meshes;
 // GPU experiments, one per profiling window in turn: 0 normal, 1 no side targets (blits, snapshots,
 // draws into other images), 2 no 2D draws on the main image, 3 no 3D meshes, 4 main depth not kept.
 static int g_exp_mode = 0;
@@ -329,7 +437,8 @@ void PresentImage(VglTexture *image) {
         for (auto &slot : g_prof_slots) slot = 0;
         g_tick_wall_us = 0;
         g_vita_wait_us = 0;
-        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present\n", g_hoisted / 300.0);
+        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms); mesh draws %.0f with discards, %.0f without\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0);
+        g_draws_discard = g_draws_plain = 0;
         g_hoisted = 0;
 
         if (g_exp_mode == 4) {
@@ -791,6 +900,7 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
         std::fprintf(stderr, "gfx: ur0:data/libshacccg.suprx is missing; install it with ShaRKBR33D. Drawing nothing.\n");
         return;
     }
+    GlStartWorker();
     // 8 MB of the legacy vertex pool for client-side arrays; textures over 1 MB go to CDRAM.
     // vglInitExtended returns whether it fell back to a smaller resolution, not whether it worked.
     if (vglInitExtended(8 * 1024 * 1024, kScreenWidth, kScreenHeight, 1 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) {
@@ -798,7 +908,7 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     }
     // No wait for the vertical blank at a swap: the game's clock paces the ticks, and a frame that
     // just misses a blank would otherwise wait a whole extra one (30 fps when 50 were possible).
-    vglWaitVblankStart(GL_FALSE);
+    vglWaitVblankStart(GL_TRUE); // the GL thread waits for the blank, not the game
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
     glOrtho(0, kScreenWidth, kScreenHeight, 0, 0, -1); // pixels, y down; window depth = vertex z in [0, 1]
@@ -830,6 +940,7 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     CreateTargetGl(S().textures[S().display]);
     std::fprintf(stderr, "gfx: vitaGL ready, logical %.0fx%.0f at scale %.3f\n", config.logical_width,
                  config.logical_height, FrameScale());
+    g_worker_on = true;
 }
 
 RendererFeatures ActiveRendererFeatures() { return {0, true, true, true, true, false, false}; }
@@ -856,7 +967,10 @@ void SetAnisotropy(int) {}
 
 bool BeginFrame() {
     TraceFirst("BeginFrame", g_trace_begin_frame);
+    GlDrain();
+    GlLock lock(g_gl_mutex);
     S().target = kMainTarget;
+    g_api_target = kMainTarget;
     if (S().ready) {
         StartTickImage();
     }
@@ -866,6 +980,8 @@ bool BeginFrame() {
 
 void EndFrame() {
     TraceFirst("EndFrame", g_trace_end_frame);
+    GlDrain();
+    GlLock lock(g_gl_mutex);
     PresentImage(Resolve(kMainTarget));
     S().in_frame = false;
 }
@@ -884,6 +1000,7 @@ FrameLayout CurrentFrameLayout() { return S().layout; }
 // --- Textures --------------------------------------------------------------------------------------
 
 TextureHandle CreateTexture(const TextureDesc &desc) {
+    GlLock gl_lock(g_gl_mutex);
     TraceFirst("CreateTexture", g_trace_create_texture);
     uint32_t      lw = desc.logical_width ? desc.logical_width : desc.width;
     uint32_t      lh = desc.logical_height ? desc.logical_height : desc.height;
@@ -901,17 +1018,22 @@ TextureHandle CreateTexture(const TextureDesc &desc) {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, desc.width, desc.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         }
     }
+    g_game_info[handle] = texture.info;
+    g_tick_creates++;
     return handle;
 }
 
 TextureHandle CreatePalette() {
+    GlLock gl_lock(g_gl_mutex);
     TextureHandle handle = AddTexture({256, 1, 256, 1, TextureFormat::Rgba8, 1, true, false, false, false});
     S().textures[handle].is_palette = true;
+    g_game_info[handle] = S().textures[handle].info;
     return handle;
 }
 
 TextureHandle CreateRenderTarget(uint32_t logical_width, uint32_t logical_height, bool has_alpha,
                                  bool share_main_depth, bool frame_target) {
+    GlLock gl_lock(g_gl_mutex);
     // Phase 3: real off-screen targets. Until then draws into one are skipped.
     TextureHandle handle = AddTexture(TargetInfo(logical_width, logical_height, has_alpha, share_main_depth, frame_target));
     VglTexture &texture = S().textures[handle];
@@ -919,6 +1041,8 @@ TextureHandle CreateRenderTarget(uint32_t logical_width, uint32_t logical_height
     if (S().ready) {
         CreateTargetGl(texture);
     }
+    g_game_info[handle] = texture.info;
+    g_tick_creates++;
     return handle;
 }
 
@@ -937,7 +1061,16 @@ TextureHandle FindNamedRenderTarget(std::string_view name) {
     return found == S().named.end() ? kNullTexture : found->second;
 }
 
+void DestroyTextureNow(TextureHandle texture);
 void DestroyTexture(TextureHandle texture) {
+    if (texture != S().canonical[0] && texture != S().canonical[1] && texture != S().display) g_game_info.erase(texture);
+    std::erase_if(S().named, [&](const auto &entry) { return entry.second == texture; });
+    GlEnqueue([texture] {
+        GlLock lock(g_gl_mutex);
+        DestroyTextureNow(texture);
+    });
+}
+void DestroyTextureNow(TextureHandle texture) {
     if (texture == S().canonical[0] || texture == S().canonical[1] || texture == S().display) {
         return;
     }
@@ -964,8 +1097,32 @@ void DestroyTexture(TextureHandle texture) {
     std::erase_if(S().named, [&](const auto &entry) { return entry.second == texture; });
 }
 
+bool UpdateTextureGl(TextureHandle handle, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                     const void *pixels, uint32_t row_length);
+// The pixels are copied and the upload queued behind the GL thread's work, so the game thread doesn't
+// wait for it and the tick being drawn keeps the texture it was recorded with.
 bool UpdateTexture(TextureHandle handle, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                    const void *pixels, uint32_t row_length) {
+    auto info = g_game_info.find(handle);
+    if (info == g_game_info.end() || pixels == nullptr || mip != 0) {
+        return info != g_game_info.end();
+    }
+    const uint32_t bpp = info->second.format == TextureFormat::Index8 ? 1 : 4;
+    const uint32_t stride = row_length ? row_length : w;
+    auto copy = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(w) * h * bpp);
+    g_tick_upload_bytes += copy->size();
+    for (uint32_t row = 0; row < h; row++) {
+        std::memcpy(copy->data() + static_cast<size_t>(row) * w * bpp,
+                    static_cast<const uint8_t *>(pixels) + static_cast<size_t>(row) * stride * bpp, static_cast<size_t>(w) * bpp);
+    }
+    GlEnqueue([=] {
+        GlLock lock(g_gl_mutex);
+        UpdateTextureGl(handle, 0, x, y, w, h, copy->data(), w);
+    });
+    return true;
+}
+bool UpdateTextureGl(TextureHandle handle, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                     const void *pixels, uint32_t row_length) {
     auto found = S().textures.find(handle);
     if (found == S().textures.end() || pixels == nullptr || mip != 0) {
         return found != S().textures.end();
@@ -1009,14 +1166,18 @@ bool UpdateTextureNow(TextureHandle texture, uint32_t mip, uint32_t x, uint32_t 
 }
 
 bool UpdatePalette(TextureHandle palette, const uint32_t *rgba, uint32_t first, uint32_t count) {
-    auto found = S().textures.find(palette);
-    if (found == S().textures.end() || rgba == nullptr) {
+    if (!g_game_info.contains(palette) || rgba == nullptr) {
         return false;
     }
-    for (uint32_t i = 0; i < count && first + i < 256; i++) {
-        found->second.palette[first + i] = rgba[i];
-    }
-    found->second.palette_generation++;
+    count = first < 256 ? std::min(count, 256 - first) : 0;
+    std::vector<uint32_t> copy(rgba, rgba + count);
+    GlEnqueue([palette, first, copy = std::move(copy)] {
+        GlLock lock(g_gl_mutex);
+        auto found = S().textures.find(palette);
+        if (found == S().textures.end()) return;
+        for (size_t i = 0; i < copy.size(); i++) found->second.palette[first + i] = copy[i];
+        found->second.palette_generation++;
+    });
     return true;
 }
 
@@ -1024,17 +1185,15 @@ std::optional<TextureInfo> GetTextureInfo(TextureHandle texture) {
     if (texture == kMainTarget || texture == kPreviousFrame) {
         TextureInfo info = TargetInfo(static_cast<uint32_t>(S().config.logical_width),
                                       static_cast<uint32_t>(S().config.logical_height), true, false, true);
-        if (VglTexture *image = Resolve(texture)) {
-            info.pixel_width = image->info.pixel_width;
-            info.pixel_height = image->info.pixel_height;
-        }
+        info.pixel_width = S().main_w;
+        info.pixel_height = S().main_h;
         return info;
     }
-    auto found = S().textures.find(texture);
-    if (found == S().textures.end()) {
+    auto found = g_game_info.find(texture);
+    if (found == g_game_info.end()) {
         return std::nullopt;
     }
-    return found->second.info;
+    return found->second;
 }
 
 // Same as Kazarov's (resources.cpp): the PS2's alpha runs 0 to 128.
@@ -1049,10 +1208,12 @@ void ConvertPs2Alpha(uint32_t *rgba, size_t count) {
 // --- Meshes ----------------------------------------------------------------------------------------
 
 MeshHandle CreateMesh(std::span<const Vertex3D> vertices, std::span<const uint32_t> indices) {
+    GlLock gl_lock(g_gl_mutex);
     if (vertices.empty() || indices.empty()) {
         return kNullMesh;
     }
     MeshHandle handle = S().next_mesh++;
+    g_game_meshes[handle] = true;
     auto &mesh = S().meshes[handle];
     mesh.vertices.assign(vertices.begin(), vertices.end());
     mesh.indices.assign(indices.begin(), indices.end());
@@ -1082,12 +1243,22 @@ bool ApplyMeshVertices(MeshHandle mesh, uint32_t first, std::span<const Vertex3D
 // vertices it was recorded with.
 bool UpdateMeshVertices(MeshHandle mesh, uint32_t first, std::span<const Vertex3D> vertices) {
     if (RecordMeshUpdate(mesh, first, vertices)) {
-        return S().meshes.contains(mesh);
+        return g_game_meshes.contains(mesh);
     }
+    GlDrain();
+    GlLock gl_lock(g_gl_mutex);
     return ApplyMeshVertices(mesh, first, vertices);
 }
 
+void DestroyMeshNow(MeshHandle mesh);
 void DestroyMesh(MeshHandle mesh) {
+    g_game_meshes.erase(mesh);
+    GlEnqueue([mesh] {
+        GlLock lock(g_gl_mutex);
+        DestroyMeshNow(mesh);
+    });
+}
+void DestroyMeshNow(MeshHandle mesh) {
     auto found = S().meshes.find(mesh);
     if (found == S().meshes.end()) return;
     for (auto &[key, range] : found->second.ranges) {
@@ -1351,7 +1522,9 @@ float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, float vfog : TEXCOOR
             uniform sampler2D tex,
             uniform float4 fparams, uniform float4 fogcol) : COLOR
 {
+#if DISCARDS
     if (vclip.x < 0.0 || vclip.y < 0.0 || vclip.z < 0.0) discard;
+#endif
     float4 c;
     if (fparams.x > 0.5) {
         float4 t = tex2D(tex, vtex);
@@ -1359,6 +1532,7 @@ float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, float vfog : TEXCOOR
     } else {
         c = float4(vcolor.rgb, vcolor.a * 1.9921875);
     }
+#if DISCARDS
     float f = fparams.y;
     float a = c.a;
     float r = fparams.z;
@@ -1374,6 +1548,7 @@ float4 main(float4 vcolor : COLOR, float2 vtex : TEXCOORD0, float vfog : TEXCOOR
         else keep = abs(a - r) >= 0.004;
         if (!keep) discard;
     }
+#endif
     c.rgb = lerp(fogcol.rgb, c.rgb, vfog);
     return c;
 }
@@ -1384,11 +1559,13 @@ struct MeshProgram {
     GLint  m[4], n[3], l[4], c[4], base, unlit, params, params2, fparams, tex, bones, w0, w1, fogp, fogcol, cp0, cp1, params3, s[4];
     bool   tried = false;
 };
-MeshProgram g_mesh_programs[2]; // plain, skinned
+// Plain and skinned, each with and without the fragment discards (clip planes, alpha test): a shader
+// that can discard stops the GPU from skipping hidden pixels, so draws that need neither use the other.
+MeshProgram g_mesh_programs[4]; // [skinned + 2 * no_discards]
 const Prog0Palette *g_palette = nullptr; // the palette of the mesh draw being run
 
-bool MeshProgramReady(bool skinned = false) {
-    MeshProgram &p = g_mesh_programs[skinned ? 1 : 0];
+bool MeshProgramReady(bool skinned = false, bool discards = true) {
+    MeshProgram &p = g_mesh_programs[(skinned ? 1 : 0) + (discards ? 0 : 2)];
     if (p.tried) return p.program != 0;
     p.tried = true;
     auto compile = [](GLenum type, const char *source) -> GLuint {
@@ -1407,7 +1584,8 @@ bool MeshProgramReady(bool skinned = false) {
     };
     std::string vertex_source = std::string(skinned ? "#define SKINNED 1\n" : "#define SKINNED 0\n") + kMeshVertexCg;
     GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, vertex_source.c_str());
-    GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, kMeshFragmentCg);
+    std::string fragment_source = std::string(discards ? "#define DISCARDS 1\n" : "#define DISCARDS 0\n") + kMeshFragmentCg;
+    GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, fragment_source.c_str());
     if (!vs || !fs) return false;
     p.program = glCreateProgram();
     glAttachShader(p.program, vs);
@@ -1446,8 +1624,8 @@ bool MeshProgramReady(bool skinned = false) {
     p.fogcol = glGetUniformLocation(p.program, "fogcol");
     p.bones = skinned ? glGetUniformLocation(p.program, "bones") : -1;
     p.tex = glGetUniformLocation(p.program, "tex");
-    std::fprintf(stderr, "gfx: mesh shader%s ready (program %u, m0 %d base %d fparams %d)\n", skinned ? " (skinned)" : "", p.program, p.m[0], p.base,
-                 p.fparams);
+    std::fprintf(stderr, "gfx: mesh shader%s%s ready (program %u, m0 %d base %d fparams %d)\n", skinned ? " (skinned)" : "",
+                 discards ? "" : " (no discards)", p.program, p.m[0], p.base, p.fparams);
     return true;
 }
 
@@ -1456,7 +1634,13 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
                  const Prog0Constants *p0, uint32_t face, bool textured, const DrawState &state, bool skinned = false,
                  GLuint ibo = 0, uint32_t first_index = 0, const uint32_t *client_indices = nullptr) {
     const uint64_t u_t0 = ProfNow();
-    MeshProgram &p = g_mesh_programs[skinned ? 1 : 0];
+    const bool clips = (p0 == nullptr && (mc.flags & (kMeshClip0 | kMeshClip1)) != 0) ||
+                       (p0 != nullptr && (p0->flags & kProg0Scissor) != 0) || (mc.flags & (kMeshClip0 | kMeshClip1)) != 0;
+    const bool alpha_test = state.alpha_test && state.alpha_func != AlphaFunc::Always &&
+                            !(state.alpha_func == AlphaFunc::GEqual && state.alpha_ref == 0);
+    const bool discards = clips || alpha_test || !MeshProgramReady(skinned, false);
+    (discards ? g_draws_discard : g_draws_plain)++;
+    MeshProgram &p = g_mesh_programs[(skinned ? 1 : 0) + (discards ? 0 : 2)];
     if (g_cur_program != p.program) { glUseProgram(p.program); g_cur_program = p.program; }
     float params2[4] = {p0 == nullptr ? 1.0f : 0.0f, 0, 0, 0}; // normalise normals (mesh.vert), not prog0's
     if (p0 == nullptr && (mc.flags & kMeshWorldUv) != 0) {
@@ -1840,8 +2024,8 @@ float LogicalHeight() { return S().config.logical_height; }
 LogicalRect LogicalFrame() { return {0.0f, 0.0f, S().config.logical_width, S().config.logical_height}; }
 LogicalRect LogicalFrame(TextureHandle) { return LogicalFrame(); }
 
-void          SetRenderTarget(TextureHandle target) { S().target = target; }
-TextureHandle CurrentRenderTarget() { return S().target; }
+void          SetRenderTarget(TextureHandle target) { g_api_target = target; }
+TextureHandle CurrentRenderTarget() { return g_api_target; }
 
 LogicalMapping GetLogicalMapping(TextureHandle target) {
     if (target == kMainTarget || target == kPreviousFrame) {
@@ -2073,14 +2257,18 @@ void RunOne(const Command &c) {
 }
 
 void Run(const Commands &commands, bool draws_on_main_only) {
-    const TextureHandle saved = S().target;
+    TextureHandle saved;
+    {
+        GlLock lock(g_gl_mutex);
+        saved = S().target;
+    }
     const bool hoisting = !draws_on_main_only;
     const bool skip_main_reads = false;
     std::vector<uint8_t> hoist;
     if (hoisting) {
         hoist = PlanHoist(commands);
         for (size_t i = 0; i < commands.size(); i++) {
-            if (hoist[i]) { RunOne(commands[i]); g_hoisted++; }
+            if (hoist[i]) { GlLock lock(g_gl_mutex); RunOne(commands[i]); g_hoisted++; }
         }
     }
     for (size_t i = 0; i < commands.size(); i++) {
@@ -2090,8 +2278,10 @@ void Run(const Commands &commands, bool draws_on_main_only) {
         if (draws_on_main_only && c.target != kMainTarget) continue;
         if (skip_main_reads && (c.kind == Command::Kind::Snapshot ||
                                 (c.kind == Command::Kind::Blit && (c.src == kMainTarget || c.src == kPreviousFrame)))) continue;
+        GlLock lock(g_gl_mutex);
         RunOne(c);
     }
+    GlLock lock(g_gl_mutex);
     S().target = saved;
 }
 
@@ -2104,13 +2294,16 @@ void Draw2D(Primitive primitive, std::span<const Vertex2D> vertices, const Textu
         const uint64_t rec_t0 = ProfNow();
         struct Done { uint64_t t; ~Done() { g_logic_us[8] += ProfNow() - t; } } done{rec_t0};
         Command &c = g_recording->emplace_back(Command{Command::Kind::Draw});
-        c.target = S().target;
+        c.target = g_api_target;
         c.primitive = primitive;
         c.vertices.assign(vertices.begin(), vertices.end());
         c.binding = binding;
         c.state = state;
         return;
     }
+    GlDrain();
+    GlLock lock(g_gl_mutex);
+    S().target = g_api_target;
     ExecDraw2D(primitive, vertices, binding, state);
 }
 
@@ -2119,7 +2312,7 @@ void Clear(bool clear_color, const uint8_t color[4], bool clear_depth, float dep
     TraceFirst("Clear", g_trace_clear);
     if (g_recording) {
         Command &c = g_recording->emplace_back(Command{Command::Kind::Clear});
-        c.target = S().target;
+        c.target = g_api_target;
         c.clear_color = clear_color && color != nullptr;
         if (c.clear_color) std::memcpy(c.color, color, 4);
         c.clear_depth = clear_depth;
@@ -2128,13 +2321,16 @@ void Clear(bool clear_color, const uint8_t color[4], bool clear_depth, float dep
         if (rect) c.rect = *rect;
         return;
     }
+    GlDrain();
+    GlLock lock(g_gl_mutex);
+    S().target = g_api_target;
     ExecClear(clear_color, color, clear_depth, depth, rect);
 }
 
 bool BlitTexture(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect, Filter filter) {
     if (g_recording) {
         Command &c = g_recording->emplace_back(Command{Command::Kind::Blit});
-        c.target = S().target;
+        c.target = g_api_target;
         c.src = src;
         c.dst = dst;
         c.src_rect = src_rect;
@@ -2142,6 +2338,9 @@ bool BlitTexture(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_r
         c.filter = filter;
         return true;
     }
+    GlDrain();
+    GlLock lock(g_gl_mutex);
+    S().target = g_api_target;
     return ExecBlit(src, src_rect, dst, dst_rect, filter);
 }
 
@@ -2164,6 +2363,9 @@ void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<
                      std::span<const uint32_t> indices, const MeshConstants &mc, const Prog0Constants *p0,
                      const TextureBinding &binding, const DrawState &state, const Prog0Palette *palette = nullptr) {
     if (!g_recording) {
+        GlDrain();
+        GlLock lock(g_gl_mutex);
+        S().target = g_api_target;
         g_palette = palette;
         if (mesh != kNullMesh) ExecMeshHandle(mesh, first, count, mc, p0, binding, state);
         else ExecMesh(vertices.data(), vertices.size(), indices.data(), 0, static_cast<uint32_t>(indices.size()), mc, p0,
@@ -2173,7 +2375,7 @@ void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<
     const uint64_t rec_t0 = ProfNow();
     struct Done { uint64_t t; ~Done() { g_logic_us[8] += ProfNow() - t; } } done{rec_t0};
     Command &c = g_recording->emplace_back(Command{Command::Kind::Mesh});
-    c.target = S().target;
+    c.target = g_api_target;
     c.mesh = mesh;
     c.first = first;
     c.count = count;
@@ -2209,10 +2411,13 @@ void DrawMeshImmediateProg0(std::span<const Vertex3D> vertices, std::span<const 
 bool SnapshotFrame(TextureHandle dst) {
     if (g_recording) {
         Command &c = g_recording->emplace_back(Command{Command::Kind::Snapshot});
-        c.target = S().target;
+        c.target = g_api_target;
         c.dst = dst;
         return true;
     }
+    GlDrain();
+    GlLock lock(g_gl_mutex);
+    S().target = g_api_target;
     return ExecSnapshot(dst);
 }
 void ReadDepth(uint32_t, float, float, float, float) {}
@@ -2241,10 +2446,20 @@ void BeginRecording(RecordingKind kind) {
     if (kind == RecordingKind::Game) {
         S().prof_record_start = sceKernelGetProcessTimeWide();
         if (g_last_begin_us != 0) g_tick_wall_us += S().prof_record_start - g_last_begin_us;
+        static unsigned long long last_logic[10] = {};
+        const uint64_t gap = g_last_begin_us != 0 ? S().prof_record_start - g_last_begin_us : 0;
+        if (gap > 45000) {
+            std::fprintf(stderr, "hitch: a game tick took %.1f ms (town loop %.1f, town draw %.1f, move %.1f, recording %.1f; waited for the GL thread %.1f ms; %llu KB uploaded, %llu textures/targets made)\n",
+                         gap / 1000.0, (g_logic_us[0] >= last_logic[0] ? g_logic_us[0] - last_logic[0] : g_logic_us[0]) / 1000.0, (g_logic_us[5] >= last_logic[5] ? g_logic_us[5] - last_logic[5] : g_logic_us[5]) / 1000.0,
+                         (g_logic_us[1] >= last_logic[1] ? g_logic_us[1] - last_logic[1] : g_logic_us[1]) / 1000.0, (g_logic_us[8] >= last_logic[8] ? g_logic_us[8] - last_logic[8] : g_logic_us[8]) / 1000.0, g_tick_drain_us / 1000.0,
+                         g_tick_upload_bytes / 1024, g_tick_creates);
+        }
+        for (int i = 0; i < 10; i++) last_logic[i] = g_logic_us[i];
+        g_tick_drain_us = g_tick_upload_bytes = g_tick_creates = 0;
         g_last_begin_us = S().prof_record_start;
     }
     S().recording = true;
-    S().target = kMainTarget;
+    g_api_target = kMainTarget;
     g_recording = std::make_shared<Commands>();
 }
 
@@ -2287,72 +2502,99 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         return false;
     }
     if (options.canonical) {
-        g_skipping_tick = g_vita_tick_late && !g_skipped_last;
+        // Skip this tick's picture while the GL thread is still on the last one (or, without the
+        // thread, when the tick came in late).
+        if (g_worker_on) {
+            // Ticks per picture from the smoothed picture time, changed only past a margin so it doesn't flicker.
+            const double ticks = g_frame_ema_us.load() / 16667.0;
+            if (ticks > g_cadence + 0.30) g_cadence = std::min(4, g_cadence + 1);
+            else if (g_cadence > 1 && ticks < g_cadence - 1 - 0.10) g_cadence--;
+            g_ticks_since_render++;
+            g_skipping_tick = g_ticks_since_render < g_cadence || g_canonical_inflight.load() > 0;
+            if (!g_skipping_tick) g_ticks_since_render = 0;
+        } else {
+            g_skipping_tick = g_vita_tick_late && !g_skipped_last;
+        }
+        if (g_skipping_tick && g_worker_on) g_busy_skips++;
         g_skipped_last = g_skipping_tick;
         if (g_skipping_tick) {
             g_skipped_ticks_window++;
             return true;
         }
-        const uint64_t canonical_start = sceKernelGetProcessTimeWide();
-        StartTickImage();
-        Run(*found->second, false);
-        S().prof_canonical_us += sceKernelGetProcessTimeWide() - canonical_start;
-        ++g_canonical_renders;
-        // Pictures of the tick image for checking on hardware: L + R + Select saves shot_1, shot_2, ...;
-        // shot_latest is refreshed every ~30 s.
-        static bool combo_was_down = false;
-        static int  shots_taken = 0;
-        SceCtrlData pad{};
-        sceCtrlPeekBufferPositive(0, &pad, 1);
-        const unsigned combo = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT;
-        const bool combo_down = (pad.buttons & combo) == combo;
-        if (combo_down && !combo_was_down) {
-            char shot[32];
-            std::snprintf(shot, sizeof shot, "shot_%d", ++shots_taken);
-            DumpTarget(Resolve(kMainTarget), shot);
-            std::fprintf(stderr, "gfx: %s: tick %d, %u commands:\n", shot, g_canonical_renders,
-                         static_cast<unsigned>(found->second->size()));
-            int index = 0;
-            for (const Command &c : *found->second) {
-                if (index < 600) DescribeCommand(c, index);
-                index++;
+        std::shared_ptr<Commands> commands = found->second;
+        g_canonical_inflight++;
+        GlEnqueue([commands] {
+            struct Done { ~Done() { g_canonical_inflight--; } } done;
+            const uint64_t canonical_start = sceKernelGetProcessTimeWide();
+            g_frame_start_us.store(canonical_start);
+            {
+                GlLock lock(g_gl_mutex);
+                StartTickImage();
             }
-            BindTarget(Resolve(kMainTarget));
-        }
-        combo_was_down = combo_down;
-        if (g_canonical_renders % 900 == 0) {
-            DumpTarget(Resolve(kMainTarget), "shot_latest");
-            BindTarget(Resolve(kMainTarget));
-        }
-        if (g_canonical_renders == -1) {
-            std::fprintf(stderr, "gfx: tick %d, %u commands:\n", g_canonical_renders,
-                         static_cast<unsigned>(found->second->size()));
-            int index = 0;
-            for (const Command &c : *found->second) {
-                if (index < 400) DescribeCommand(c, index);
-                index++;
+            Run(*commands, false);
+            GlLock lock(g_gl_mutex);
+            g_frame_render_us.store(static_cast<uint32_t>(sceKernelGetProcessTimeWide() - canonical_start));
+            S().prof_canonical_us += sceKernelGetProcessTimeWide() - canonical_start;
+            ++g_canonical_renders;
+            // Pictures of the tick image for checking on hardware: L + R + Select saves shot_1, shot_2, ...;
+            // shot_latest is refreshed every ~30 s.
+            static bool combo_was_down = false;
+            static int  shots_taken = 0;
+            SceCtrlData pad{};
+            sceCtrlPeekBufferPositive(0, &pad, 1);
+            const unsigned combo = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT;
+            const bool combo_down = (pad.buttons & combo) == combo;
+            if (combo_down && !combo_was_down) {
+                char shot[32];
+                std::snprintf(shot, sizeof shot, "shot_%d", ++shots_taken);
+                DumpTarget(Resolve(kMainTarget), shot);
+                std::fprintf(stderr, "gfx: %s: tick %d, %u commands:\n", shot, g_canonical_renders,
+                             static_cast<unsigned>(commands->size()));
+                int index = 0;
+                for (const Command &c : *commands) {
+                    if (index < 600) DescribeCommand(c, index);
+                    index++;
+                }
+                BindTarget(Resolve(kMainTarget));
             }
-            char name[32];
-            std::snprintf(name, sizeof name, "shot%d_main", g_canonical_renders);
-            DumpTarget(Resolve(kMainTarget), name);
-            for (const auto &[target_name, handle] : S().named) {
-                std::snprintf(name, sizeof name, "shot%d_rt%lu", g_canonical_renders, static_cast<unsigned long>(handle));
-                std::fprintf(stderr, "gfx: target %lu is \"%s\"\n", static_cast<unsigned long>(handle), target_name.c_str());
-                DumpTarget(Resolve(handle), name);
+            combo_was_down = combo_down;
+            if (g_canonical_renders % 900 == 0) {
+                DumpTarget(Resolve(kMainTarget), "shot_latest");
+                BindTarget(Resolve(kMainTarget));
             }
-        }
+            if (g_canonical_renders == -1) {
+                std::fprintf(stderr, "gfx: tick %d, %u commands:\n", g_canonical_renders,
+                             static_cast<unsigned>(commands->size()));
+                int index = 0;
+                for (const Command &c : *commands) {
+                    if (index < 400) DescribeCommand(c, index);
+                    index++;
+                }
+                char name[32];
+                std::snprintf(name, sizeof name, "shot%d_main", g_canonical_renders);
+                DumpTarget(Resolve(kMainTarget), name);
+                for (const auto &[target_name, handle] : S().named) {
+                    std::snprintf(name, sizeof name, "shot%d_rt%lu", g_canonical_renders, static_cast<unsigned long>(handle));
+                    std::fprintf(stderr, "gfx: target %lu is \"%s\"\n", static_cast<unsigned long>(handle), target_name.c_str());
+                    DumpTarget(Resolve(handle), name);
+                }
+            }
+        });
         return true;
     }
     if (g_skipping_tick && options.present) {
         return true; // this tick isn't shown (see the frame skipping above)
     }
     // A display render: the tick image, with a host list or overlay drawn over it on a copy.
-    const Commands *over = nullptr;
+    std::shared_ptr<Commands> over;
     if (options.host) {
-        over = found->second.get();
+        over = found->second;
     } else if (options.overlay != nullptr) {
-        if (auto overlay = g_lists.find(options.overlay); overlay != g_lists.end()) over = overlay->second.get();
+        if (auto overlay = g_lists.find(options.overlay); overlay != g_lists.end()) over = overlay->second;
     }
+    const bool present = options.present && !g_skipping_tick;
+    GlEnqueue([over, present] {
+    GlLock lock(g_gl_mutex);
     VglTexture *image = Resolve(kMainTarget);
     if (over != nullptr && !over->empty()) {
         const int32_t w = static_cast<int32_t>(S().config.logical_width), h = static_cast<int32_t>(S().config.logical_height);
@@ -2362,18 +2604,24 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         S().main_override = kNullTexture;
         image = Resolve(S().display);
     }
-    if (options.present && !g_skipping_tick) {
+    if (present) {
         PresentImage(image);
         g_last_present_us = sceKernelGetProcessTimeWide();
+        NoteFramePresented();
     }
+    });
     return true;
 }
 
 bool PresentCanonical() {
     TraceFirst("PresentCanonical", g_trace_present_canonical);
     if (g_skipping_tick) return true;
-    PresentImage(Resolve(kMainTarget));
-    g_last_present_us = sceKernelGetProcessTimeWide();
+    GlEnqueue([] {
+        GlLock lock(g_gl_mutex);
+        PresentImage(Resolve(kMainTarget));
+        g_last_present_us = sceKernelGetProcessTimeWide();
+        NoteFramePresented();
+    });
     return true;
 }
 DisplayListStats ListStats(const DisplayList &) { return {}; }
