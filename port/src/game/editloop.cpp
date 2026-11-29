@@ -302,7 +302,12 @@ struct VitaScope {
 #define VITA_CAT(a, b) VITA_CAT2(a, b)
 #define VITA_SCOPE(slot) VitaScope VITA_CAT(vita_scope_, __LINE__)(slot)
 #define VITA_TIMED(slot, stmt) do { VitaScope vita_scope_t(slot); stmt; } while (0)
+namespace {
+unsigned long long g_vita_mark_t = 0;
+}
+#define VITA_MARK(what) do { unsigned long long n_ = sceKernelGetProcessTimeWide(); if (g_vita_mark_t) std::fprintf(stderr, "load: %-60s %8.1f ms\n", what, (n_ - g_vita_mark_t) / 1000.0); g_vita_mark_t = n_; } while (0)
 #else
+#define VITA_MARK(what)
 #define VITA_SCOPE(slot)
 #define VITA_TIMED(slot, stmt) do { stmt; } while (0)
 #endif
@@ -881,6 +886,9 @@ void FormatInto(char (&buffer)[N], std::format_string<Args...> format, Args &&..
 } // namespace
 
 int EditInit(void * /*param*/) {
+#ifdef __vita__
+    g_vita_mark_t = sceKernelGetProcessTimeWide();
+#endif
     std::string map_path;
     std::string save_path;
     int         size = 0;
@@ -941,6 +949,7 @@ int EditInit(void * /*param*/) {
     EdNPCBuffer.limit = 326000;
     EdNPCBuffer.used = 0;
     SetPacketReadBuffer(30000, 140000);
+    VITA_MARK("SetPacketReadBuffer(30000, 140000);");
     EPartsInfoBuff.used = 0;
     EditArea = new (reinterpret_cast<u_long128 *>(EtcDataBuffer.Alloc(Quadwords<CEditArea>(4)))) CEditArea[4];
     pEditGround = new (reinterpret_cast<u_long128 *>(EtcDataBuffer.Alloc(Quadwords<CEditGround>(1)))) CEditGround;
@@ -992,6 +1001,7 @@ int EditInit(void * /*param*/) {
     }
 
     SndSetReadBuffer(read_buffer);
+    VITA_MARK("SndSetReadBuffer(read_buffer);");
 
     if (StartEventNo < 0) {
         int bgm = EditMapInfo->bgm_no;
@@ -1024,6 +1034,7 @@ int EditInit(void * /*param*/) {
     }
 
     EdInitSoundSrc();
+    VITA_MARK("EdInitSoundSrc();");
     EdEventInfo.world_coord_enable = false;
     EdEventInfo.main_character = Chara;
     EdEventInfo.main_texture_animation = CharaTexAnimeData;
@@ -1047,6 +1058,7 @@ int EditInit(void * /*param*/) {
     EdEventData = nullptr;
     simple_event = 0;
     LoadScript();
+    VITA_MARK("LoadScript();");
     now_fog = EditMapInfo->fog[0];
     MainCamera.SetFollow(0.0f, 0.0f, 0.0f);
     MainCamera.Step(10);
@@ -1058,6 +1070,7 @@ int EditInit(void * /*param*/) {
     MainCamera.SetHeight(-10.0f);
     MainCamera.FollowOff();
     LoadTexture();
+    VITA_MARK("LoadTexture();");
 
     if (interior_test == 0) {
         LoadGroundData();
@@ -1113,8 +1126,10 @@ int EditInit(void * /*param*/) {
     }
 
     pEditGround->RemakeGrid();
+    VITA_MARK("pEditGround->RemakeGrid();");
     GameMode = ED_MODE_UNK_0;
     EdMoveCharaInit();
+    VITA_MARK("EdMoveCharaInit();");
     end_counter = 0;
     door_open_cnt = 0;
     EdStepTimeFlag = 1;
@@ -1146,7 +1161,9 @@ int EditInit(void * /*param*/) {
     EdCreateVillagerTable(EditMapInfo);
     EdInitVillagerControl();
     EdInitVillagerTable(NowTime, EditMapInfo);
+    VITA_MARK("EdInitVillagerTable(NowTime, EditMapInfo);");
     EdLoadMainChara("chara/c01d.chr", "info.cfg", &CharaBuffer);
+    VITA_MARK("EdLoadMainChara");
     sceVu0FVECTOR start_position = {0.0f, 0.0f, 0.0f, 1.0f};
     sceVu0FVECTOR start_rotation = {0.0f, 0.0f, 0.0f, 0.0f};
     sceVu0FVECTOR fade;
@@ -1168,6 +1185,7 @@ int EditInit(void * /*param*/) {
     EdEffectGroup.Initialize(EffectTable__3, 128);
     EdEffectGroup.Clear();
     EdInitMesParam();
+    VITA_MARK("EdInitMesParam();");
     EditMes1.tex_block = 26;
     EditEventMes1.tex_block = 26;
     EditMes1.tex_buff = MesWinTexBuff_01;
@@ -1231,6 +1249,7 @@ int EditInit(void * /*param*/) {
     CommonMenuMes3.SetBuff_system(SystemMes);
     EdClearSystemMes();
     EdInitOpenItemBox(TreasureCursorOpen, TreasureCursor);
+    VITA_MARK("EdInitOpenItemBox(TreasureCursorOpen, TreasureCursor);");
     exit_loop = 0;
     loop_counter = 0;
     key_counter = 0;
@@ -1265,6 +1284,7 @@ int EditInit(void * /*param*/) {
     EdInitThunderEffect();
     EdInitDrawDay();
     InitWorkBuffer();
+    VITA_MARK("InitWorkBuffer();");
     int event_no = StartEventNo;
 
     if (event_no < 0) {
@@ -1284,6 +1304,7 @@ int EditInit(void * /*param*/) {
 
     debug_flag_set = 1;
     ItemVolumeStep.CheckItemVolume();
+    VITA_MARK("ItemVolumeStep.CheckItemVolume();");
     return 0;
 }
 

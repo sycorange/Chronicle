@@ -53,6 +53,7 @@ static unsigned long long g_tick_wall_us = 0, g_last_begin_us = 0;
 static unsigned long long g_prof_slots[8] = {};
 static unsigned long long g_sub_us[8] = {}, g_d2_verts = 0;
 static GLuint g_cur_program = 0;
+static unsigned long long g_batched_draws = 0, g_batch_flushes = 0;
 static unsigned long long g_draws_discard = 0, g_draws_plain = 0;
 
 // --- The GL thread ---------------------------------------------------------------------------------
@@ -159,7 +160,7 @@ static int g_exp_mode = 0;
 static const char *const kExpNames[4] = {"normal", "side work first", "no copies of the main image", "side work first + no copies"};
 static unsigned long long g_hoisted = 0;
 static unsigned long long g_logic_us[10] = {};
-static const char *const kLogicNames[10] = {"loop", "move", "edit mode|dungeon draw", "camera|player draw", "area clip", "main draw|dungeon map", "mouse|monsters", "after draw", "recording", "spare"};
+static const char *const kLogicNames[10] = {"loop", "move", "edit mode|dungeon draw", "camera|player draw", "area clip|snd driver", "main draw|dungeon map", "mouse|monsters", "after draw|dungeon sound", "recording", "snd se seq"};
 extern "C" void VitaLogicProf(int slot, unsigned long long us) { if (slot >= 0 && slot < 10) g_logic_us[slot] += us; }
 static inline void UseFfp() { if (g_cur_program != 0) { glUseProgram(0); g_cur_program = 0; } }
 static inline uint64_t ProfNow() { return sceKernelGetProcessTimeWide(); }
@@ -425,7 +426,7 @@ void PresentImage(VglTexture *image) {
                      g_sub_us[5] / 300e3, g_sub_us[6] / 300e3, g_d2_verts / 300.0);
         if (S().prof_ticks) {
             char line[512]; int len = std::snprintf(line, sizeof line, "prof:   logic per tick (ms):");
-            for (int i = 0; i < 9; i++) len += std::snprintf(line + len, sizeof line - len, " %s %.2f%s", kLogicNames[i], g_logic_us[i] / 1000.0 / S().prof_ticks, i < 8 ? "," : "");
+            for (int i = 0; i < 10; i++) len += std::snprintf(line + len, sizeof line - len, " %s %.2f%s", kLogicNames[i], g_logic_us[i] / 1000.0 / S().prof_ticks, i < 9 ? "," : "");
             std::fprintf(stderr, "%s\n", line);
         }
         for (auto &v : g_logic_us) v = 0;
@@ -438,7 +439,8 @@ void PresentImage(VglTexture *image) {
         for (auto &slot : g_prof_slots) slot = 0;
         g_tick_wall_us = 0;
         g_vita_wait_us = 0;
-        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms); mesh draws %.0f with discards, %.0f without\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0);
+        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
+        g_batched_draws = g_batch_flushes = 0;
         g_draws_discard = g_draws_plain = 0;
         g_hoisted = 0;
 
@@ -1310,6 +1312,32 @@ bool InvertAffineTransform(const float m[16], float inverse[16]) {
 
 // --- Drawing (all no-ops) --------------------------------------------------------------------------
 
+// Consecutive 2D draws into the same target with the same texture and state go to the GPU as one
+// draw while a list runs (Run): the dungeon's effects and HUD were ~200 tiny draws a frame, each one
+// costing vitaGL ~60 us.
+struct Batch2D {
+    bool           active = false;
+    TextureHandle  target = kNullTexture;
+    TextureBinding binding{};
+    DrawState      state{};
+    bool           textured = false;
+    float          u_scale = 1.0f, v_scale = 1.0f;
+};
+Batch2D g_batch2d;
+bool    g_batching2d = false;
+
+void Flush2D() {
+    if (!g_batch2d.active) return;
+    g_batch2d.active = false;
+    if (!S().positions.empty()) {
+        g_batch_flushes++;
+        DrawScratch(GL_TRIANGLES, g_batch2d.textured);
+    }
+    S().positions.clear();
+    S().uvs.clear();
+    S().colors.clear();
+}
+
 void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const TextureBinding &binding,
                 const DrawState &state) {
     // Stencil isn't done yet. The stencil draws are the shadow volumes and the shadow quad, which
@@ -1322,43 +1350,74 @@ void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const T
         S().skipped_other++;
         return;
     }
-    OpenFrameIfNeeded();
+    const bool lines = primitive == Primitive::Lines || primitive == Primitive::LineStrip;
+    const bool joins = g_batching2d && !lines && g_batch2d.active && g_batch2d.target == S().target &&
+                       g_batch2d.binding == binding && g_batch2d.state == state;
     const uint64_t d2b_t0 = ProfNow();
-    if (!BindCurrentTarget()) {
-        S().skipped_target++;
-        return;
-    }
     float u_scale = 1.0f, v_scale = 1.0f;
-    bool  textured = binding.texture != kNullTexture && BindTexture(binding, u_scale, v_scale);
-    if (binding.texture != kNullTexture && !textured) {
-        S().skipped_texture++;
-        return; // a texture that cannot be shown yet (a render target): skip rather than draw a blank quad
+    bool  textured = false;
+    if (joins) {
+        textured = g_batch2d.textured;
+        u_scale = g_batch2d.u_scale;
+        v_scale = g_batch2d.v_scale;
+        g_batched_draws++;
+    } else {
+        Flush2D();
+        OpenFrameIfNeeded();
+        if (!BindCurrentTarget()) {
+            S().skipped_target++;
+            return;
+        }
+        textured = binding.texture != kNullTexture && BindTexture(binding, u_scale, v_scale);
+        if (binding.texture != kNullTexture && !textured) {
+            S().skipped_texture++;
+            return; // a texture that cannot be shown yet (a render target): skip rather than draw a blank quad
+        }
+        KeepDepth(state);
+        ApplyState(state);
     }
-    KeepDepth(state);
-    ApplyState(state);
-    GLenum mode = GL_TRIANGLES;
+    // Everything but lines goes in as a triangle list, so draws can be joined.
+    static thread_local std::vector<uint32_t> order;
+    order.clear();
+    const size_t count = vertices.size();
     switch (primitive) {
-        case Primitive::Triangles: mode = GL_TRIANGLES; break;
-        case Primitive::TriangleStrip: mode = GL_TRIANGLE_STRIP; break;
-        case Primitive::TriangleFan: mode = GL_TRIANGLE_FAN; break;
-        case Primitive::Lines: mode = GL_LINES; break;
-        case Primitive::LineStrip: mode = GL_LINE_STRIP; break;
-        case Primitive::Quads: mode = GL_TRIANGLES; break;
+        case Primitive::Triangles:
+        case Primitive::Lines:
+        case Primitive::LineStrip:
+            for (size_t i = 0; i < count; i++) order.push_back(static_cast<uint32_t>(i));
+            break;
+        case Primitive::Quads:
+            for (size_t q = 0; q + 3 < count; q += 4)
+                for (uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u}) order.push_back(static_cast<uint32_t>(q) + i);
+            break;
+        case Primitive::TriangleStrip:
+            for (size_t i = 0; i + 2 < count; i++) {
+                const uint32_t a = static_cast<uint32_t>(i), b = a + 1, c = a + 2;
+                if (i % 2 == 0) { order.push_back(a); order.push_back(b); order.push_back(c); }
+                else { order.push_back(b); order.push_back(a); order.push_back(c); }
+            }
+            break;
+        case Primitive::TriangleFan:
+            for (size_t i = 1; i + 1 < count; i++) {
+                order.push_back(0);
+                order.push_back(static_cast<uint32_t>(i));
+                order.push_back(static_cast<uint32_t>(i + 1));
+            }
+            break;
     }
     {
-        const bool   quads = primitive == Primitive::Quads;
-        const size_t n = quads ? vertices.size() / 4 * 6 : vertices.size();
-        S().positions.resize(n * 3);
-        S().uvs.resize(n * 2);
-        S().colors.resize(n * 4);
-        float   *pos = S().positions.data(), *uv = S().uvs.data();
-        uint8_t *col = S().colors.data();
+        const size_t n = order.size();
+        const size_t base = S().positions.size() / 3;
+        S().positions.resize((base + n) * 3);
+        S().uvs.resize((base + n) * 2);
+        S().colors.resize((base + n) * 4);
+        float   *pos = S().positions.data() + base * 3, *uv = S().uvs.data() + base * 2;
+        uint8_t *col = S().colors.data() + base * 4;
         const float sx = S().target_sx, sy = S().target_sy;
         const bool  fix_alpha = state.blend && state.alpha.c == 2;
         const int   fix = state.alpha.fix;
-        static constexpr uint8_t kQuad[6] = {0, 1, 2, 0, 2, 3};
         for (size_t k = 0; k < n; k++) {
-            const Vertex2D &v = quads ? vertices[k / 6 * 4 + kQuad[k % 6]] : vertices[k];
+            const Vertex2D &v = vertices[order[k]];
             pos[0] = v.x * sx;
             pos[1] = v.y * sy;
             pos[2] = 1.0f - v.z; // GS depth 1 near: GL 0 near
@@ -1376,7 +1435,23 @@ void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const T
         }
     }
     g_sub_us[5] += ProfNow() - d2b_t0;
-    DrawScratch(mode, textured);
+    if (lines || !g_batching2d) {
+        DrawScratch(primitive == Primitive::Lines ? GL_LINES : primitive == Primitive::LineStrip ? GL_LINE_STRIP : GL_TRIANGLES,
+                    textured);
+        S().positions.clear();
+        S().uvs.clear();
+        S().colors.clear();
+        return;
+    }
+    if (!joins) {
+        g_batch2d.active = true;
+        g_batch2d.target = S().target;
+        g_batch2d.binding = binding;
+        g_batch2d.state = state;
+        g_batch2d.textured = textured;
+        g_batch2d.u_scale = u_scale;
+        g_batch2d.v_scale = v_scale;
+    }
 }
 bool DepthPlanesAvailable() { return false; }
 void DrawDepthPlanes2D(const DepthPlanes2D &, std::span<const Vertex2D, 4>, const TextureBinding &, const DrawState &) {}
@@ -2243,6 +2318,7 @@ std::vector<uint8_t> PlanHoist(const Commands &commands) {
 }
 
 void RunOne(const Command &c) {
+        if (c.kind != Command::Kind::Draw) Flush2D();
         S().target = c.target;
         const uint64_t kind_t0 = sceKernelGetProcessTimeWide();
         switch (c.kind) {
@@ -2274,11 +2350,18 @@ void Run(const Commands &commands, bool draws_on_main_only) {
     const bool hoisting = !draws_on_main_only;
     const bool skip_main_reads = false;
     std::vector<uint8_t> hoist;
+    struct BatchScope {
+        bool was;
+        BatchScope() : was(g_batching2d) { g_batching2d = true; }
+        ~BatchScope() { GlLock lock(g_gl_mutex); Flush2D(); g_batching2d = was; }
+    } batch_scope;
     if (hoisting) {
         hoist = PlanHoist(commands);
         for (size_t i = 0; i < commands.size(); i++) {
             if (hoist[i]) { GlLock lock(g_gl_mutex); RunOne(commands[i]); g_hoisted++; }
         }
+        GlLock lock(g_gl_mutex);
+        Flush2D();
     }
     for (size_t i = 0; i < commands.size(); i++) {
         const Command &c = commands[i];

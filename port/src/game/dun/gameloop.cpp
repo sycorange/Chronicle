@@ -1986,7 +1986,7 @@ int GameLoop() {
         return 1;
     }
 
-    SndStep();
+    VITA_DUN(7, SndStep());
     return 0;
 }
 
