@@ -20,6 +20,7 @@ extern "C" void vglSetFramebufferStoreLoadMode(GLuint id, GLboolean store, GLboo
 #include <psp2/ctrl.h>
 #include <psp2/gxm.h>
 extern "C" void vglSetupRenderTargetScenesNum(uint8_t display_size, uint8_t fbo_size); // our vitaGL build has it
+extern "C" unsigned int vgl_dprof[8]; // our vitaGL build: glDrawElements timing
 
 #include <algorithm>
 #include <array>
@@ -601,6 +602,10 @@ void PresentImage(VglTexture *image) {
                      g_drawcall_n[2] / 300.0, g_drawcall_us[2] / 300e3, g_drawcall_tris[2] / 300.0,
                      g_drawcall_n[3] / 300.0, g_drawcall_us[3] / 300e3, g_drawcall_tris[3] / 300.0);
         for (int i = 0; i < 4; i++) g_drawcall_n[i] = g_drawcall_us[i] = g_drawcall_tris[i] = 0;
+        std::fprintf(stderr, "prof:   inside vitaGL's glDrawElements a present (ms): fragment program and textures %.2f, attributes %.2f, vertex program %.2f, uniforms %.2f, streams %.2f, scene start %.2f, gxm draw %.2f; %.1f calls\n",
+                     vgl_dprof[0] / 300e3, vgl_dprof[1] / 300e3, vgl_dprof[2] / 300e3, vgl_dprof[3] / 300e3, vgl_dprof[4] / 300e3,
+                     vgl_dprof[5] / 300e3, vgl_dprof[6] / 300e3, vgl_dprof[7] / 300.0);
+        for (int i = 0; i < 8; i++) vgl_dprof[i] = 0;
         {
             std::string names;
             for (const auto &[name, n] : g_snap_names) {
