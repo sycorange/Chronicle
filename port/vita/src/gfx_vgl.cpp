@@ -101,6 +101,7 @@ static void SaveAspectSetting() {
 }
 static int g_volume_offset = 0;
 static int g_main_scenes = 1, g_other_scenes = 1;
+static unsigned long long g_drawcall_n[4] = {}, g_drawcall_us[4] = {}, g_drawcall_tris[4] = {};
 // Snapshots of the main image: copied, or reused because the main image has not changed since but
 // for draws that sample the copy (a run of sprites over the frame); and the main depth's last user.
 static unsigned long long g_snap_copied = 0, g_snap_reused = 0, g_depth_dropped = 0;
@@ -594,6 +595,12 @@ void PresentImage(VglTexture *image) {
         g_draws_discard = g_draws_plain = 0;
         g_hoisted = 0;
         g_late_skips = 0;
+        std::fprintf(stderr, "prof:   mesh draw calls a present by time: <20us %.1f (%.2f ms, %.0f tris), 20-50us %.1f (%.2f ms, %.0f tris), 50-200us %.1f (%.2f ms, %.0f tris), >200us %.1f (%.2f ms, %.0f tris)\n",
+                     g_drawcall_n[0] / 300.0, g_drawcall_us[0] / 300e3, g_drawcall_tris[0] / 300.0,
+                     g_drawcall_n[1] / 300.0, g_drawcall_us[1] / 300e3, g_drawcall_tris[1] / 300.0,
+                     g_drawcall_n[2] / 300.0, g_drawcall_us[2] / 300e3, g_drawcall_tris[2] / 300.0,
+                     g_drawcall_n[3] / 300.0, g_drawcall_us[3] / 300e3, g_drawcall_tris[3] / 300.0);
+        for (int i = 0; i < 4; i++) g_drawcall_n[i] = g_drawcall_us[i] = g_drawcall_tris[i] = 0;
         {
             std::string names;
             for (const auto &[name, n] : g_snap_names) {
@@ -2240,6 +2247,15 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
     }
     const uint64_t tl_t0 = ProfNow();
     g_sub_us[3] += tl_t0 - dr_t0;
+    {
+        // How the draw calls' time is spread: a steady cost each, or a few calls that wait (the GPU
+        // behind, its command buffers full).
+        const uint64_t took = tl_t0 - dr_t0;
+        const int      bucket = took < 20 ? 0 : took < 50 ? 1 : took < 200 ? 2 : 3;
+        g_drawcall_n[bucket]++;
+        g_drawcall_us[bucket] += took;
+        g_drawcall_tris[bucket] += count / 3;
+    }
     if (skinned) {
         glDisableVertexAttribArray(4);
         glDisableVertexAttribArray(5);
