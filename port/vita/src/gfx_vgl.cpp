@@ -155,6 +155,8 @@ static bool                              g_tick_shown = true; // decided when th
 static uint64_t                          g_rec_begin_us = 0;
 static double                            g_rec_ema_us = 10000.0;
 static unsigned long long                g_late_skips = 0;
+static double                            g_late_ema = 16667.0; // microseconds between game ticks, smoothed
+static int                               g_shadow_budget = 4, g_shadow_hold = 0;
 static bool g_skipped_last = false; // the last tick's picture was left out
 // Dynamic resolution: images of the frame are drawn into the top-left part of their pixels, this
 // fraction of each side, and the screen shows that part stretched. Lowered while the GPU finishes
@@ -649,7 +651,7 @@ void PresentImage(VglTexture *image) {
         for (auto &slot : g_prof_slots) slot = 0;
         g_tick_wall_us = 0;
         g_vita_wait_us = 0;
-        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up; resolution %.0f%%, GPU tail %.1f ms; performance mode %d); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_dyn_wanted.load() * 100.0, g_tail_ema_us / 1000.0, g_perf_mode ? 1 : 0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
+        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up; resolution %.0f%%, GPU tail %.1f ms; performance mode %d; monster shadows %d, tick %.1f ms); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_dyn_wanted.load() * 100.0, g_tail_ema_us / 1000.0, g_perf_mode ? 1 : 0, g_shadow_budget, g_late_ema / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
         g_batched_draws = g_batch_flushes = 0;
         g_draws_discard = g_draws_plain = 0;
         g_hoisted = 0;
@@ -2622,6 +2624,7 @@ bool          VitaTickShown() { return g_shadows_on && (!g_worker_on || g_tick_s
 // Whether this tick's picture will be drawn at all (its recording is dropped otherwise).
 bool          VitaTickDrawn() { return !g_worker_on || g_tick_shown; }
 bool          VitaPerfMode() { return g_perf_mode; }
+int           VitaShadowBudget() { return g_shadow_budget; }
 void          SetRenderTarget(TextureHandle target) { g_api_target = target; }
 TextureHandle CurrentRenderTarget() { return g_api_target; }
 
@@ -3367,6 +3370,23 @@ void BeginRecording(RecordingKind kind) {
             g_late_skips++;
         }
         g_rec_begin_us = now;
+        // Monster shadow budget: when ticks keep ending late (the game falling behind), fewer
+        // monsters cast shadow volumes; back up again once it keeps time.
+        // The game keeps time when its ticks average 1/60 s apart; past that it runs slow.
+        static uint64_t last_tick_begin = 0;
+        if (last_tick_begin != 0 && now - last_tick_begin < 100000) {
+            g_late_ema += (static_cast<double>(now - last_tick_begin) - g_late_ema) * 0.02;
+        }
+        last_tick_begin = now;
+        if (g_shadow_hold > 0) {
+            g_shadow_hold--;
+        } else if (g_late_ema > 17500.0 && g_shadow_budget > 0) {
+            g_shadow_budget--;
+            g_shadow_hold = 90;
+        } else if (g_late_ema < 16900.0 && g_shadow_budget < 4) {
+            g_shadow_budget++;
+            g_shadow_hold = 180;
+        }
     }
     g_recording = std::make_shared<Commands>();
 }

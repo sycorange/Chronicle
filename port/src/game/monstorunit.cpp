@@ -44,6 +44,10 @@
 #include "userstatus.hpp"
 #include "weaponelement.hpp"
 
+#ifdef __vita__
+namespace gfx { int VitaShadowBudget(); }
+#endif
+
 namespace dc::game {
 
 using namespace dc::platform;
@@ -923,7 +927,7 @@ void CMonstorUnit::DrawShadowMonstor() {
 #ifdef __vita__
     // The Vita builds each shadow volume on the CPU, a few ms apiece: only the monsters nearest the
     // player cast one, so a crowded room does not slow the game down.
-    constexpr int kVitaShadowCasters = 4;
+    const int kVitaShadowCasters = gfx::VitaShadowBudget(); // 4, fewer while the game falls behind
     int           casters[16];
     int           caster_count = 0;
     for (int i = 0; i < 16; i++) {
