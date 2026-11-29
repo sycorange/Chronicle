@@ -691,12 +691,22 @@ namespace dc::platform {
 
 float ConfigDetailDistance() {
     float distance = g_config.detail_distance;
+#ifdef __vita__
+    // The Vita keeps retail's own distances unless the config asks for more.
+    return distance > 0.0f ? distance : 1.0f;
+#else
     return distance > 0.0f ? distance : std::numeric_limits<float>::infinity();
+#endif
 }
 
 float ConfigShadowDistance() {
     float distance = g_config.shadow_distance;
+#ifdef __vita__
+    // The Vita keeps retail's own distances unless the config asks for more.
+    return distance > 0.0f ? distance : 1.0f;
+#else
     return distance > 0.0f ? distance : std::numeric_limits<float>::infinity();
+#endif
 }
 
 Config ConfigParse(std::string_view text) {

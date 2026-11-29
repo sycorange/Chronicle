@@ -930,7 +930,11 @@ void MainDraw() {
     }
 
     EdDrawOffMap = EdEventInfo.suppress_background;
+#ifdef __vita__
+    EdDrawOffMapShadow = 1; // stencil shadows aren't drawn on the Vita yet: skip building them
+#else
     EdDrawOffMapShadow = EdEventInfo.suppress_shadows;
+#endif
     EdIn_Chara->GetPosition(position);
 
     if (EdDrawOffMap == 0) {

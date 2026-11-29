@@ -1794,6 +1794,9 @@ void EdDrawCharacter(CCharacter *player, int player_draw_mask, int npc_count, CN
         }
     }
 
+#ifdef __vita__
+    draw_shadows = 0; // stencil shadows aren't drawn on the Vita yet: skip building them
+#endif
     if (draw_shadows != 0) {
         sceVu0FMATRIX light_direction;
         sceVu0FMATRIX shadow_direction;

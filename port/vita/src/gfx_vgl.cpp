@@ -43,6 +43,19 @@ extern "C" volatile int g_vita_tick_late = 0;
 extern "C" unsigned long long g_vita_wait_us = 0;
 static unsigned long long g_tick_wall_us = 0, g_last_begin_us = 0;
 static unsigned long long g_prof_slots[8] = {};
+static unsigned long long g_sub_us[8] = {}, g_d2_verts = 0;
+static GLuint g_cur_program = 0;
+// GPU experiments, one per profiling window in turn: 0 normal, 1 no side targets (blits, snapshots,
+// draws into other images), 2 no 2D draws on the main image, 3 no 3D meshes, 4 main depth not kept.
+static int g_exp_mode = 0;
+static const char *const kExpNames[4] = {"normal", "side work first", "no copies of the main image", "side work first + no copies"};
+static unsigned long long g_hoisted = 0;
+static unsigned long long g_logic_us[10] = {};
+static const char *const kLogicNames[10] = {"edit loop", "move chara", "edit mode", "camera", "area clip", "main draw", "mouse/zoom", "after draw", "recording", "spare"};
+extern "C" void VitaLogicProf(int slot, unsigned long long us) { if (slot >= 0 && slot < 10) g_logic_us[slot] += us; }
+static inline void UseFfp() { if (g_cur_program != 0) { glUseProgram(0); g_cur_program = 0; } }
+static inline uint64_t ProfNow() { return sceKernelGetProcessTimeWide(); }
+static unsigned long long g_kind_us[6] = {}, g_kind_n[6] = {}, g_upload_bytes = 0, g_upload_n = 0, g_new_vbo_n = 0;
 extern "C" void VitaProfAdd(int slot, unsigned long long us) {
     if (slot >= 0 && slot < 8) g_prof_slots[slot] += us;
 }
@@ -80,6 +93,8 @@ struct VglTexture {
     GLuint                fbo = 0;      // render targets: the framebuffer drawing into gl
     GLuint                depth = 0;    // and its depth-stencil renderbuffer
     GLuint                attached_depth = 0; // the depth attached now: its own, or the main image's
+    bool                  keeps_depth = false; // depth stored across scenes (only targets drawn with depth)
+    bool                  loads_depth = false; // and loaded again: from the first scene after it was stored
 };
 
 struct VglState {
@@ -292,11 +307,40 @@ void PresentImage(VglTexture *image) {
                          "present tick end %.2f ms, between frames %.2f ms\n",
                          g_prof_slots[0] / t, g_prof_slots[1] / t, g_prof_slots[2] / t, g_prof_slots[3] / t, g_prof_slots[4] / t);
         }
+        std::fprintf(stderr, "prof:   per present by kind (ms / count): draw2d %.2f/%.0f clear %.2f/%.0f blit %.2f/%.0f snapshot %.2f/%.0f mesh %.2f/%.0f meshupdate %.2f/%.0f; vbo uploads %.0f (%.0f KB), new vbos %.1f\n",
+                     g_kind_us[0] / 300e3, g_kind_n[0] / 300.0, g_kind_us[1] / 300e3, g_kind_n[1] / 300.0, g_kind_us[2] / 300e3, g_kind_n[2] / 300.0,
+                     g_kind_us[3] / 300e3, g_kind_n[3] / 300.0, g_kind_us[4] / 300e3, g_kind_n[4] / 300.0, g_kind_us[5] / 300e3, g_kind_n[5] / 300.0,
+                     g_upload_n / 300.0, g_upload_bytes / 300.0 / 1024, g_new_vbo_n / 300.0);
+        std::fprintf(stderr, "prof:   mesh parts per present: texture %.2f, state %.2f, uniforms %.2f, draw call %.2f, tail %.2f ms; draw2d prep %.2f, draw2d call %.2f ms, %.0f verts\n",
+                     g_sub_us[0] / 300e3, g_sub_us[1] / 300e3, g_sub_us[2] / 300e3, g_sub_us[3] / 300e3, g_sub_us[4] / 300e3,
+                     g_sub_us[5] / 300e3, g_sub_us[6] / 300e3, g_d2_verts / 300.0);
+        if (S().prof_ticks) {
+            char line[512]; int len = std::snprintf(line, sizeof line, "prof:   logic per tick (ms):");
+            for (int i = 0; i < 9; i++) len += std::snprintf(line + len, sizeof line - len, " %s %.2f%s", kLogicNames[i], g_logic_us[i] / 1000.0 / S().prof_ticks, i < 8 ? "," : "");
+            std::fprintf(stderr, "%s\n", line);
+        }
+        for (auto &v : g_logic_us) v = 0;
+        for (auto &v : g_sub_us) v = 0;
+        g_d2_verts = 0;
+        for (int i = 0; i < 6; ++i) g_kind_us[i] = g_kind_n[i] = 0;
+        g_upload_bytes = g_upload_n = g_new_vbo_n = 0;
         S().prof_record_us = S().prof_commands = S().prof_ticks = 0;
         g_skipped_ticks_window = 0;
         for (auto &slot : g_prof_slots) slot = 0;
         g_tick_wall_us = 0;
         g_vita_wait_us = 0;
+        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present\n", g_hoisted / 300.0);
+        g_hoisted = 0;
+
+        if (g_exp_mode == 4) {
+            for (TextureHandle h : S().canonical) {
+                VglTexture *t = Resolve(h);
+                if (t != nullptr && t->fbo != 0) {
+                    vglSetFramebufferStoreLoadMode(t->fbo, GL_FALSE, GL_FALSE);
+                    t->keeps_depth = t->loads_depth = false;
+                }
+            }
+        }
         S().prof_window_start = now;
     }
     if (++S().frames % 300 == 1) {
@@ -356,6 +400,9 @@ void CreateTargetGl(VglTexture &texture) {
                 texture.depth = spare.depth;
                 texture.attached_depth = spare.attached_depth;
                 g_spare_targets.erase(g_spare_targets.begin() + static_cast<long>(i));
+                vglSetFramebufferStoreLoadMode(texture.fbo, GL_FALSE, GL_FALSE);
+                texture.keeps_depth = false;
+                texture.loads_depth = false;
                 S().bound_fbo = ~0u;
                 glBindFramebuffer(GL_FRAMEBUFFER, texture.fbo);
                 glViewport(0, 0, w, h);
@@ -414,7 +461,10 @@ void CreateTargetGl(VglTexture &texture) {
     // The Vita's GPU renders in tiles and by default drops a framebuffer's depth at the end of each
     // scene, i.e. at every switch to another target. The game switches targets mid-frame (effects,
     // copies) and then goes on drawing the room with the depth it had: keep it across scenes.
-    vglSetFramebufferStoreLoadMode(texture.fbo, GL_TRUE, GL_TRUE);
+    // Only targets that are drawn with depth pay for that (KeepDepth); the others skip the memory traffic.
+    vglSetFramebufferStoreLoadMode(texture.fbo, GL_FALSE, GL_FALSE);
+    texture.keeps_depth = false;
+    texture.loads_depth = false;
     GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     static int logged = 0;
     if (logged++ < 200) {
@@ -445,6 +495,11 @@ bool BindTarget(VglTexture *texture) {
     if (S().bound_fbo == texture->fbo) {
         return true;
     }
+    if (texture->keeps_depth && !texture->loads_depth) {
+        // Its depth has been stored since its last scene: from now on each scene starts from it.
+        vglSetFramebufferStoreLoadMode(texture->fbo, GL_TRUE, GL_TRUE);
+        texture->loads_depth = true;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, texture->fbo);
     S().prof_fbo_binds++;
     glViewport(0, 0, texture->info.pixel_width, texture->info.pixel_height);
@@ -457,6 +512,21 @@ bool BindTarget(VglTexture *texture) {
 }
 
 bool BindCurrentTarget() { return BindTarget(Resolve(S().target)); }
+
+// A target drawn with depth keeps it across scenes from then on: the game switches targets mid-frame
+// and goes on drawing with the depth it had.
+void KeepDepthNow() {
+    VglTexture *texture = Resolve(S().target);
+    if (texture == nullptr || texture->fbo == 0 || texture->keeps_depth) return;
+    // Store from this scene on; loading waits until a store has happened (BindTarget), as the memory
+    // holds nothing yet.
+    texture->keeps_depth = true;
+    vglSetFramebufferStoreLoadMode(texture->fbo, GL_TRUE, GL_FALSE);
+}
+void KeepDepth(const DrawState &state) {
+    if (state.depth_test == DepthTest::Always && !state.depth_write) return;
+    KeepDepthNow();
+}
 
 // One textured quad: src (logical texels of the bound texture, size tw x th) onto dst (logical units
 // of the bound target), no blending or tests.
@@ -482,6 +552,7 @@ void DrawTexturedQuad(float dx, float dy, float dw, float dh, float sx, float sy
     glVertexPointer(3, GL_FLOAT, 0, positions);
     glColorPointer(4, GL_UNSIGNED_BYTE, 0, white);
     glTexCoordPointer(2, GL_FLOAT, 0, uvs);
+    UseFfp();
     glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
@@ -678,7 +749,11 @@ void DrawArrays(GLenum mode, bool textured, const float *positions, const float 
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisable(GL_TEXTURE_2D);
     }
+    UseFfp();
+    const uint64_t d2_t0 = ProfNow();
     glDrawArrays(mode, 0, static_cast<GLsizei>(count));
+    g_sub_us[6] += ProfNow() - d2_t0;
+    g_d2_verts += count;
     S().draws_this_frame++;
 }
 
@@ -1068,6 +1143,7 @@ void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const T
         return;
     }
     OpenFrameIfNeeded();
+    const uint64_t d2b_t0 = ProfNow();
     if (!BindCurrentTarget()) {
         S().skipped_target++;
         return;
@@ -1078,10 +1154,8 @@ void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const T
         S().skipped_texture++;
         return; // a texture that cannot be shown yet (a render target): skip rather than draw a blank quad
     }
+    KeepDepth(state);
     ApplyState(state);
-    S().positions.clear();
-    S().uvs.clear();
-    S().colors.clear();
     GLenum mode = GL_TRIANGLES;
     switch (primitive) {
         case Primitive::Triangles: mode = GL_TRIANGLES; break;
@@ -1091,17 +1165,37 @@ void ExecDraw2D(Primitive primitive, std::span<const Vertex2D> vertices, const T
         case Primitive::LineStrip: mode = GL_LINE_STRIP; break;
         case Primitive::Quads: mode = GL_TRIANGLES; break;
     }
-    if (primitive == Primitive::Quads) {
-        for (size_t q = 0; q + 3 < vertices.size(); q += 4) {
-            for (size_t i : {0, 1, 2, 0, 2, 3}) {
-                PushVertex(vertices[q + i], textured, u_scale, v_scale, state);
+    {
+        const bool   quads = primitive == Primitive::Quads;
+        const size_t n = quads ? vertices.size() / 4 * 6 : vertices.size();
+        S().positions.resize(n * 3);
+        S().uvs.resize(n * 2);
+        S().colors.resize(n * 4);
+        float   *pos = S().positions.data(), *uv = S().uvs.data();
+        uint8_t *col = S().colors.data();
+        const float sx = S().target_sx, sy = S().target_sy;
+        const bool  fix_alpha = state.blend && state.alpha.c == 2;
+        const int   fix = state.alpha.fix;
+        static constexpr uint8_t kQuad[6] = {0, 1, 2, 0, 2, 3};
+        for (size_t k = 0; k < n; k++) {
+            const Vertex2D &v = quads ? vertices[k / 6 * 4 + kQuad[k % 6]] : vertices[k];
+            pos[0] = v.x * sx;
+            pos[1] = v.y * sy;
+            pos[2] = 1.0f - v.z; // GS depth 1 near: GL 0 near
+            uv[0] = v.u * u_scale;
+            uv[1] = v.v * v_scale;
+            for (int c = 0; c < 3; c++) {
+                const int value = textured ? v.color[c] * 2 : v.color[c]; // textured: 0x80 is 1.0
+                col[c] = static_cast<uint8_t>(value > 255 ? 255 : value);
             }
-        }
-    } else {
-        for (const Vertex2D &v : vertices) {
-            PushVertex(v, textured, u_scale, v_scale, state);
+            const int alpha = (fix_alpha ? fix : v.color[3]) * 2; // GS alpha 0x80 is 1.0
+            col[3] = static_cast<uint8_t>(alpha > 255 ? 255 : alpha);
+            pos += 3;
+            uv += 2;
+            col += 4;
         }
     }
+    g_sub_us[5] += ProfNow() - d2b_t0;
     DrawScratch(mode, textured);
 }
 bool DepthPlanesAvailable() { return false; }
@@ -1360,9 +1454,10 @@ bool MeshProgramReady(bool skinned = false) {
 // Draws a mesh with the shader; vertices is the expanded (unindexed) list, or a VBO when vbo != 0.
 void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float projection[16], const MeshConstants &mc,
                  const Prog0Constants *p0, uint32_t face, bool textured, const DrawState &state, bool skinned = false,
-                 GLuint ibo = 0, uint32_t first_index = 0) {
+                 GLuint ibo = 0, uint32_t first_index = 0, const uint32_t *client_indices = nullptr) {
+    const uint64_t u_t0 = ProfNow();
     MeshProgram &p = g_mesh_programs[skinned ? 1 : 0];
-    glUseProgram(p.program);
+    if (g_cur_program != p.program) { glUseProgram(p.program); g_cur_program = p.program; }
     float params2[4] = {p0 == nullptr ? 1.0f : 0.0f, 0, 0, 0}; // normalise normals (mesh.vert), not prog0's
     if (p0 == nullptr && (mc.flags & kMeshWorldUv) != 0) {
         params2[1] = 1.0f;
@@ -1479,14 +1574,20 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
         glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, base_pointer + sizeof(Vertex3D) + offsetof(Prog0Skin, weight));
         glVertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, base_pointer + sizeof(Vertex3D) + offsetof(Prog0Skin, bone));
     }
+    const uint64_t dr_t0 = ProfNow();
+    g_sub_us[2] += dr_t0 - u_t0;
     if (ibo != 0) {
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
         glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT,
                        reinterpret_cast<const void *>(static_cast<uintptr_t>(first_index) * 4));
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    } else if (client_indices != nullptr) {
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT, client_indices);
     } else {
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(count));
     }
+    const uint64_t tl_t0 = ProfNow();
+    g_sub_us[3] += tl_t0 - dr_t0;
     if (skinned) {
         glDisableVertexAttribArray(4);
         glDisableVertexAttribArray(5);
@@ -1496,7 +1597,7 @@ void DrawMeshGpu(const Vertex3D *vertices, size_t count, GLuint vbo, const float
     glDisableVertexAttribArray(2);
     glDisableVertexAttribArray(3);
     if (vbo) glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glUseProgram(0);
+    g_sub_us[4] += ProfNow() - tl_t0;
     S().draws_this_frame++;
 }
 
@@ -1546,13 +1647,18 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
         S().skinned_skipped++;
         return;
     }
+    KeepDepth(state);
     float u_scale = 1.0f, v_scale = 1.0f;
+    const uint64_t bt_t0 = ProfNow();
     bool  textured = binding.texture != kNullTexture && BindTexture(binding, u_scale, v_scale);
+    const uint64_t as_t0 = ProfNow();
+    g_sub_us[0] += as_t0 - bt_t0;
     if (binding.texture != kNullTexture && !textured) {
         S().skipped_texture++;
         return;
     }
     ApplyState(state);
+    g_sub_us[1] += ProfNow() - as_t0;
     float projection[16];
     std::memcpy(projection, mc.mvp, sizeof projection);
     for (int c = 0; c < 4; c++) projection[c * 4 + 2] = mc.mvp[c * 4 + 3] - 2.0f * mc.mvp[c * 4 + 2];
@@ -1561,6 +1667,20 @@ void ExecMesh(const Vertex3D *vertices, size_t vertex_count, const uint32_t *ind
                     g_elements->ibo, first);
         if (p0 != nullptr) S().prog0_draws++; else S().mesh_draws++;
         return;
+    }
+    if (range == nullptr && indices != nullptr && (skinned || MeshProgramReady())) {
+        // One-off mesh data: let the GPU index it straight from the arrays.
+        uint32_t limit = static_cast<uint32_t>(skinned ? vertex_count / 2 : vertex_count);
+        bool ok = limit > 0;
+        const uint64_t chk = ProfNow();
+        for (uint32_t i = first; ok && i < first + count; i++) ok = indices[i] < limit;
+        S().prof_mesh_cpu_us += ProfNow() - chk;
+        if (ok) {
+            DrawMeshGpu(vertices, limit, 0, projection, mc, p0, state.prog0_face, textured, state, skinned, 0, 0,
+                        indices + first);
+            if (p0 != nullptr) S().prog0_draws++; else S().mesh_draws++;
+            return;
+        }
     }
     if (skinned || MeshProgramReady()) {
         const uint64_t gpu_start = sceKernelGetProcessTimeWide();
@@ -1682,6 +1802,7 @@ void ExecMeshHandle(MeshHandle mesh, uint32_t first, uint32_t count, const MeshC
         // The whole mesh goes to the GPU once (again when its vertices change); draws are index ranges.
         const GLsizei vertex_bytes = static_cast<GLsizei>(data.vertices.size() * sizeof(Vertex3D));
         if (data.vbo == 0) {
+            g_new_vbo_n++;
             glGenBuffers(1, &data.vbo);
             glBindBuffer(GL_ARRAY_BUFFER, data.vbo);
             glBufferData(GL_ARRAY_BUFFER, vertex_bytes, data.vertices.data(), GL_DYNAMIC_DRAW);
@@ -1695,6 +1816,7 @@ void ExecMeshHandle(MeshHandle mesh, uint32_t first, uint32_t count, const MeshC
         } else if (data.vertices_dirty) {
             glBindBuffer(GL_ARRAY_BUFFER, data.vbo);
             glBufferSubData(GL_ARRAY_BUFFER, 0, vertex_bytes, data.vertices.data());
+            g_upload_bytes += vertex_bytes; g_upload_n++;
             glBindBuffer(GL_ARRAY_BUFFER, 0);
             data.vertices_dirty = false;
         }
@@ -1762,6 +1884,7 @@ void ExecClear(bool clear_color, const uint8_t color[4], bool clear_depth, float
         bits |= GL_COLOR_BUFFER_BIT;
     }
     if (clear_depth) {
+        KeepDepthNow();
         glDepthMask(GL_TRUE);
         glClearDepth(1.0 - depth); // GS depth 1 near: GL 0 near
         bits |= GL_DEPTH_BUFFER_BIT;
@@ -1895,12 +2018,40 @@ void DescribeCommand(const Command &c, int index) {
 
 int g_canonical_renders = 0;
 
-void Run(const Commands &commands, bool draws_on_main_only) {
-    const TextureHandle saved = S().target;
-    for (const Command &c : commands) {
-        if (draws_on_main_only && (c.kind != Command::Kind::Draw && c.kind != Command::Kind::Clear)) continue;
-        if (draws_on_main_only && c.target != kMainTarget) continue;
+// Side work that doesn't depend on the main image this frame (texture animation copies, the
+// compass's own image) runs before the main image's draws, so the main image isn't split into more
+// GPU scenes than its own reads (water copy, depth of field) need.
+std::vector<uint8_t> PlanHoist(const Commands &commands) {
+    std::vector<uint8_t> hoist(commands.size(), 0);
+    std::vector<TextureHandle> tainted, read_late;
+    auto has = [](const std::vector<TextureHandle> &v, TextureHandle h) { return std::find(v.begin(), v.end(), h) != v.end(); };
+    for (size_t i = 0; i < commands.size(); i++) {
+        const Command &c = commands[i];
+        TextureHandle write = kNullTexture, read = kNullTexture;
+        switch (c.kind) {
+            case Command::Kind::Draw: case Command::Kind::Mesh: write = c.target; read = c.binding.texture; break;
+            case Command::Kind::Clear: write = c.target; break;
+            case Command::Kind::Blit: write = c.dst; read = c.src; break;
+            case Command::Kind::Snapshot: write = c.dst; read = kMainTarget; break;
+            case Command::Kind::MeshUpdate: break;
+        }
+        bool ok = c.kind != Command::Kind::MeshUpdate && write != kNullTexture && write != kMainTarget &&
+                  write != kPreviousFrame && read != kMainTarget && read != kPreviousFrame &&
+                  (read == kNullTexture || !has(tainted, read)) && !has(tainted, write) &&
+                  (c.kind == Command::Kind::Blit || !has(read_late, write)); // a texture animation may land a frame early
+        if (ok) {
+            hoist[i] = 1;
+        } else {
+            if (write != kNullTexture && write != kMainTarget) tainted.push_back(write);
+            if (read != kNullTexture) read_late.push_back(read);
+        }
+    }
+    return hoist;
+}
+
+void RunOne(const Command &c) {
         S().target = c.target;
+        const uint64_t kind_t0 = sceKernelGetProcessTimeWide();
         switch (c.kind) {
             case Command::Kind::Draw: ExecDraw2D(c.primitive, c.vertices, c.binding, c.state); break;
             case Command::Kind::Clear:
@@ -1917,6 +2068,29 @@ void Run(const Commands &commands, bool draws_on_main_only) {
                 g_palette = nullptr;
                 break;
         }
+        const int kind = static_cast<int>(c.kind);
+        if (kind >= 0 && kind < 6) { g_kind_us[kind] += sceKernelGetProcessTimeWide() - kind_t0; g_kind_n[kind]++; }
+}
+
+void Run(const Commands &commands, bool draws_on_main_only) {
+    const TextureHandle saved = S().target;
+    const bool hoisting = !draws_on_main_only;
+    const bool skip_main_reads = false;
+    std::vector<uint8_t> hoist;
+    if (hoisting) {
+        hoist = PlanHoist(commands);
+        for (size_t i = 0; i < commands.size(); i++) {
+            if (hoist[i]) { RunOne(commands[i]); g_hoisted++; }
+        }
+    }
+    for (size_t i = 0; i < commands.size(); i++) {
+        const Command &c = commands[i];
+        if (hoisting && hoist[i]) continue;
+        if (draws_on_main_only && (c.kind != Command::Kind::Draw && c.kind != Command::Kind::Clear)) continue;
+        if (draws_on_main_only && c.target != kMainTarget) continue;
+        if (skip_main_reads && (c.kind == Command::Kind::Snapshot ||
+                                (c.kind == Command::Kind::Blit && (c.src == kMainTarget || c.src == kPreviousFrame)))) continue;
+        RunOne(c);
     }
     S().target = saved;
 }
@@ -1927,6 +2101,8 @@ void Draw2D(Primitive primitive, std::span<const Vertex2D> vertices, const Textu
             const DrawState &state, const Presentation2D *) {
     TraceFirst("Draw2D", g_trace_draw2d, DrawingToScreen() ? "(main)" : "(render target)");
     if (g_recording) {
+        const uint64_t rec_t0 = ProfNow();
+        struct Done { uint64_t t; ~Done() { g_logic_us[8] += ProfNow() - t; } } done{rec_t0};
         Command &c = g_recording->emplace_back(Command{Command::Kind::Draw});
         c.target = S().target;
         c.primitive = primitive;
@@ -1975,6 +2151,8 @@ bool CopyTexture(TextureHandle src, Rect src_rect, TextureHandle dst, int32_t ds
 
 bool RecordMeshUpdate(MeshHandle mesh, uint32_t first, std::span<const Vertex3D> vertices) {
     if (!g_recording) return false;
+    const uint64_t rec_t0 = ProfNow();
+    struct Done { uint64_t t; ~Done() { g_logic_us[8] += ProfNow() - t; } } done{rec_t0};
     Command &c = g_recording->emplace_back(Command{Command::Kind::MeshUpdate});
     c.mesh = mesh;
     c.first = first;
@@ -1992,6 +2170,8 @@ void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<
                       binding, state);
         return;
     }
+    const uint64_t rec_t0 = ProfNow();
+    struct Done { uint64_t t; ~Done() { g_logic_us[8] += ProfNow() - t; } } done{rec_t0};
     Command &c = g_recording->emplace_back(Command{Command::Kind::Mesh});
     c.target = S().target;
     c.mesh = mesh;

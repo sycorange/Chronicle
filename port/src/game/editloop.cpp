@@ -288,6 +288,25 @@ void                OpenDoorMode();
 void                TalkMode();
 void                EventMode();
 void                EditPartsObjectOnOff();
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+extern "C" void VitaLogicProf(int slot, unsigned long long us);
+namespace {
+struct VitaScope {
+    int slot; unsigned long long t0;
+    explicit VitaScope(int s) : slot(s), t0(sceKernelGetProcessTimeWide()) {}
+    ~VitaScope() { VitaLogicProf(slot, sceKernelGetProcessTimeWide() - t0); }
+};
+}
+#define VITA_CAT2(a, b) a##b
+#define VITA_CAT(a, b) VITA_CAT2(a, b)
+#define VITA_SCOPE(slot) VitaScope VITA_CAT(vita_scope_, __LINE__)(slot)
+#define VITA_TIMED(slot, stmt) do { VitaScope vita_scope_t(slot); stmt; } while (0)
+#else
+#define VITA_SCOPE(slot)
+#define VITA_TIMED(slot, stmt) do { stmt; } while (0)
+#endif
+
 void                MainMode();
 void                EditMode();
 
@@ -345,8 +364,12 @@ class GameDrawTrace {
 public:
     GameDrawTrace() {
         static const bool enabled = [] {
+#ifdef __vita__
+            return true;
+#else
             const char *setting = std::getenv("DC_PERF_GAME_PHASES");
             return setting != nullptr && std::string_view(setting) == "1";
+#endif
         }();
         enabled_ = enabled;
         start_ = Start();
@@ -361,7 +384,11 @@ public:
         }
         Finish(GameDrawPhase::Main, start_);
         const std::uint32_t calls = game_draw_spans[static_cast<std::size_t>(GameDrawPhase::Main)].count;
+#ifdef __vita__
+        if (calls < 600) {
+#else
         if (calls < 120) {
+#endif
             return;
         }
         constexpr std::array<const char *, static_cast<std::size_t>(GameDrawPhase::Count)> names = {
@@ -1288,6 +1315,7 @@ struct ED_GRD_DATA {
  * Runs one frame of the editor and reports what it is to do next.
  */
 int EditLoop() {
+    VITA_SCOPE(0);
     goto_return_menu = 0;
 
     // Pausing is a walking action: an event must not open the pause menu, which reads state only
@@ -1520,7 +1548,7 @@ int EditLoop() {
             draw_clock = 0;
             TownMouseBegin(&MainCamera, pEditGround, MapNo, GameMode);
             MainMode();
-            MainEditMode();
+            VITA_TIMED(2, MainEditMode());
 
             if (EdCheckViewMode() == 0) {
                 NowCamera = static_cast<CCamera *>(&MainCamera);
@@ -1529,20 +1557,23 @@ int EditLoop() {
             }
 
             if (EdCheckViewMode() == 0) {
-                NowCamera->Step(1);
+                VITA_TIMED(3, NowCamera->Step(1));
             }
 
             break;
         case ED_MODE_WALK:
             if (loop_counter > 0) {
+                {
+                VITA_SCOPE(6);
                 TownMouseBegin(&MainCamera, pEditGround, MapNo, GameMode);
                 if (EdCheckViewMode() == 0) {
                     TownZoomBegin(&MainCamera, pEditGround, MapNo);
                 }
-                MainMode();
+                }
+                VITA_TIMED(1, MainMode());
             }
 
-            MainEditMode();
+            VITA_TIMED(2, MainEditMode());
 
             if (EdCheckViewMode() == 0) {
                 NowCamera = static_cast<CCamera *>(&MainCamera);
@@ -1551,7 +1582,7 @@ int EditLoop() {
             }
 
             if (EdCheckViewMode() == 0) {
-                NowCamera->Step(1);
+                VITA_TIMED(3, NowCamera->Step(1));
             }
 
             if (goto_cmp_event != 0) {
@@ -1572,11 +1603,11 @@ int EditLoop() {
             break;
         case ED_MODE_EVENT:
             NowCamera = static_cast<CCamera *>(&EventCamera);
-            MainEditMode();
+            VITA_TIMED(2, MainEditMode());
             EventMode();
             VillagerCollision();
             EdEventNPCStep();
-            NowCamera->Step(1);
+            VITA_TIMED(3, NowCamera->Step(1));
             draw_npc_cursor = 0;
             draw_clock = 0;
             goto_return_menu = 0;
@@ -1584,17 +1615,17 @@ int EditLoop() {
         case ED_MODE_TALK:
             NowCamera = static_cast<CCamera *>(&TalkCamera);
             TalkMode();
-            MainEditMode();
-            NowCamera->Step(1);
+            VITA_TIMED(2, MainEditMode());
+            VITA_TIMED(3, NowCamera->Step(1));
             draw_npc_cursor = 0;
             draw_clock = 0;
             break;
         case ED_MODE_GEORAMA:
             GamePad.SetAutoRepeat(PAD_DPAD, 20, 5);
             NowCamera = static_cast<CCamera *>(&EditCamera);
-            MainEditMode();
+            VITA_TIMED(2, MainEditMode());
             EditMode();
-            NowCamera->Step(1);
+            VITA_TIMED(3, NowCamera->Step(1));
             pEditGround->EditAreaClip(NowCamera, -1.0f);
 
             if (goto_cmp_event != 0) {
@@ -1622,9 +1653,9 @@ int EditLoop() {
             }
 
             OpenDoorMode();
-            MainEditMode();
+            VITA_TIMED(2, MainEditMode());
             door_open_cnt--;
-            NowCamera->Step(1);
+            VITA_TIMED(3, NowCamera->Step(1));
 
             if (door_open_cnt == 100 && EdInteriorDoorSound >= 0) {
                 sceVu0FVECTOR chara_pos;
@@ -1759,9 +1790,9 @@ int EditLoop() {
             Chara->Step();
             Chara->ClothStep(0);
             Chara->ShadowStep();
-            MainEditMode();
+            VITA_TIMED(2, MainEditMode());
             chg_time_cnt--;
-            NowCamera->Step(1);
+            VITA_TIMED(3, NowCamera->Step(1));
 
             if (chg_time_cnt < 0) {
                 while (ReadBGSync() != 0) {
@@ -1818,9 +1849,9 @@ int EditLoop() {
 
     if (GameMode != ED_MODE_GEORAMA && GameMode != ED_MODE_GEORAMA_MENU_INIT && GameMode != ED_MODE_RETURN_MENU_GEORAMA) {
         if (move_count > 0) {
-            pEditGround->EditAreaClip(NowCamera, -1.0f);
+            VITA_TIMED(4, pEditGround->EditAreaClip(NowCamera, -1.0f));
         } else {
-            pEditGround->EditAreaClip(NowCamera, 20000.0f);
+            VITA_TIMED(4, pEditGround->EditAreaClip(NowCamera, 20000.0f));
         }
     }
 
@@ -1831,7 +1862,7 @@ int EditLoop() {
             draw_sky = 0;
             edit_mode_draw = 1;
             edit_mode_grd_draw = 1;
-            EditMainDraw();
+            VITA_TIMED(5, EditMainDraw());
             break;
         case ED_MODE_UNK_0:
         case ED_MODE_WALK:
@@ -1853,7 +1884,7 @@ int EditLoop() {
         case ED_MODE_RETURN_MENU_WALK:
         case ED_MODE_RETURN_MENU_GEORAMA:
         case ED_MODE_DOOR_OPEN:
-            EditMainDraw();
+            VITA_TIMED(5, EditMainDraw());
             break;
         case ED_MODE_GEORAMA_MENU:
         case ED_MODE_MENU:
@@ -1865,6 +1896,7 @@ int EditLoop() {
     }
 
     CheckKeyLock();
+    VITA_SCOPE(7);
 
     sceVu0FVECTOR focus_pos;
 
@@ -2331,7 +2363,11 @@ void EditMainDraw() {
         }
 
         EdDrawOffMap = EdEventInfo.suppress_background;
+#ifdef __vita__
+        EdDrawOffMapShadow = 1; // stencil shadows aren't drawn on the Vita yet: skip building them
+#else
         EdDrawOffMapShadow = EdEventInfo.suppress_shadows;
+#endif
 
         if (EdDrawOffMap == 0) {
             const auto sky_base_start = draw_trace.Start();
