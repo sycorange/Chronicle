@@ -90,7 +90,7 @@
 #include "wind.hpp"
 
 #ifdef __vita__
-namespace gfx { bool VitaTickShown(); }
+namespace gfx { bool VitaTickShown(); bool VitaTickDrawn(); }
 #endif
 
 namespace dc::game {
@@ -2388,6 +2388,14 @@ void EditMainDraw() {
         }
 
         EdDrawOffMap = EdEventInfo.suppress_background;
+        // A tick whose picture is left out (the GL thread busy, or catching up) skips the drawing of
+        // the ground, the water and the depth of field: their calls only record drawing, which that
+        // tick throws away. Animation and the rest still advance.
+#ifdef __vita__
+        const bool picture = gfx::VitaTickDrawn();
+#else
+        const bool picture = true;
+#endif
         EdDrawOffMapShadow = EdEventInfo.suppress_shadows;
 #ifdef __vita__
         if (!gfx::VitaTickShown()) EdDrawOffMapShadow = 1; // no picture this tick: no shadow volumes
@@ -2401,7 +2409,7 @@ void EditMainDraw() {
 
             TexManager.ReloadTexture(Vif1Packet, 1);
             TexAnime.TexAnime(1);
-            pEditGround->DrawBaseGround();
+            if (picture) pEditGround->DrawBaseGround();
             draw_trace.Finish(GameDrawPhase::SkyBase, sky_base_start);
 
             // Georama mode draws the parts at walking's levels of detail, where retail drew them all at
@@ -2411,7 +2419,7 @@ void EditMainDraw() {
             constexpr int mid_lod = 0;
 
             const auto ground_first_start = draw_trace.Start();
-            pEditGround->Draw(NowTime, 1, far_lod, near_lod, mid_lod, near_lod);
+            if (picture) pEditGround->Draw(NowTime, 1, far_lod, near_lod, mid_lod, near_lod);
             draw_trace.Finish(GameDrawPhase::GroundFirst, ground_first_start);
 
             if (edit_mode_draw != 0) {
@@ -2427,7 +2435,7 @@ void EditMainDraw() {
             const auto ground_second_start = draw_trace.Start();
             TexManager.ReloadTexture(Vif1Packet, 2);
             TexAnime.TexAnime(2);
-            pEditGround->Draw(NowTime, 2, far_lod, near_lod, 0, 3);
+            if (picture) pEditGround->Draw(NowTime, 2, far_lod, near_lod, 0, 3);
             draw_trace.Finish(GameDrawPhase::GroundSecond, ground_second_start);
 
             if (edit_mode_draw != 0) {
@@ -2448,9 +2456,9 @@ void EditMainDraw() {
             const auto water_start = draw_trace.Start();
             TexManager.ReloadTexture(Vif1Packet, 0x15);
             TexAnime.TexAnime(0x15);
-            pEditGround->DrawWater(0x15);
+            if (picture) pEditGround->DrawWater(0x15);
 
-            switch (GameMode) {
+            switch (picture ? GameMode : ED_MODE_UNK_F) { // no picture: no frame copy for the water
                 case ED_MODE_WALK:
                 case ED_MODE_FISHING:
                 case ED_MODE_GEORAMA:
@@ -2490,7 +2498,7 @@ void EditMainDraw() {
             pEditGround->DrawRipple(0x15);
             draw_trace.Finish(GameDrawPhase::Water, water_start);
 
-            if (depth_of_field != 0) {
+            if (depth_of_field != 0 && picture) {
                 const auto far_dof_start = draw_trace.Start();
                 int        dof_level = 2;
 

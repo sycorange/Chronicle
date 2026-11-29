@@ -2491,6 +2491,8 @@ LogicalRect LogicalFrame(TextureHandle) { return LogicalFrame(); }
 
 // Whether this tick needs its shadow volumes: shadows on, and its picture drawn.
 bool          VitaTickShown() { return g_shadows_on && (!g_worker_on || g_tick_shown); }
+// Whether this tick's picture will be drawn at all (its recording is dropped otherwise).
+bool          VitaTickDrawn() { return !g_worker_on || g_tick_shown; }
 void          SetRenderTarget(TextureHandle target) { g_api_target = target; }
 TextureHandle CurrentRenderTarget() { return g_api_target; }
 
