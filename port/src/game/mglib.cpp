@@ -18,6 +18,10 @@
 #include <initializer_list>
 #include <optional>
 
+#ifdef __vita__
+#include <psp2/display.h>
+#endif
+
 #include "app/gameloop.hpp"
 #include "collision.hpp"
 #include "dataalloc.hpp"
@@ -403,7 +407,12 @@ unsigned long long VitaNowUs() {
 }
 } // namespace
 namespace {
+// The game steps once per vertical blank (59.94 a second, an NTSC PS2's rate), so the pictures it
+// makes and the screen's refreshes never drift apart. g_vita_next_step is when the tick now running
+// began by that schedule; g_vita_step_vcount the blank's number.
 std::chrono::steady_clock::time_point g_vita_next_step{};
+int                                   g_vita_step_vcount = 0;
+constexpr auto kVitaStep = std::chrono::microseconds(16683);
 }
 unsigned long long g_vita_endframe_end_us = 0;
 #endif
@@ -465,8 +474,12 @@ void MGEndFrame() {
     unsigned long long       vita_t1 = vita_t0, vita_t2 = vita_t0;
     {
         const auto now = std::chrono::steady_clock::now();
-        if (g_vita_next_step == std::chrono::steady_clock::time_point{}) g_vita_next_step = now;
-        g_vita_tick_late = now > g_vita_next_step + std::chrono::milliseconds(2) ? 1 : 0;
+        if (g_vita_next_step == std::chrono::steady_clock::time_point{}) {
+            g_vita_next_step = now;
+            g_vita_step_vcount = sceDisplayGetVcount();
+        }
+        // Late: this tick is ending more than 2 ms past the blank the next one should begin on.
+        g_vita_tick_late = now > g_vita_next_step + kVitaStep + std::chrono::milliseconds(2) ? 1 : 0;
     }
 #endif
     static const bool                        trace_phases = std::getenv("DC_PERF_END_FRAME") != nullptr;
@@ -548,20 +561,28 @@ void MGEndFrame() {
     // One game step every 1/60 s by its own schedule rather than the next wall-clock tick: a step
     // that ran long is followed at once by the next, so the game keeps its speed (the renderer skips
     // drawing late ticks) instead of slowing to the frame rate.
-    g_vita_next_step += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::duration<double>(1.0 / ClockTickRate()));
-    if (std::chrono::steady_clock::now() - g_vita_next_step > std::chrono::milliseconds(100)) {
-        g_vita_next_step = std::chrono::steady_clock::now(); // a load or a stall: don't race to catch up
+    g_vita_next_step += kVitaStep;
+    g_vita_step_vcount++;
+    {
+        const int behind = sceDisplayGetVcount() - g_vita_step_vcount;
+        if (behind > 6 || behind < -6) { // a load or a stall: don't race to catch up
+            g_vita_step_vcount = sceDisplayGetVcount();
+            g_vita_next_step = std::chrono::steady_clock::now();
+        }
     }
     if (!mgWaitVSync) {
         ClockPump();
     }
     const auto wait_start = std::chrono::steady_clock::now();
-    if (mgWaitVSync || ClockTickCount() == g_old_vcount) {
-        while (std::chrono::steady_clock::now() < g_vita_next_step &&
-               app::GamePresentBetweenTicks(ClockTickFraction(), g_vita_next_step)) {
+    if (sceDisplayGetVcount() < g_vita_step_vcount) {
+        // On time: the tick's picture is presented, then the next tick waits for its blank.
+        app::GamePresentBetweenTicks(ClockTickFraction(), g_vita_next_step);
+        // At most a few blanks, and the count taken again after: it may wrap.
+        for (int waits = 0; waits < 3 && sceDisplayGetVcount() < g_vita_step_vcount; waits++) {
+            sceDisplayWaitVblankStart();
         }
-        std::this_thread::sleep_until(g_vita_next_step);
+        g_vita_step_vcount = sceDisplayGetVcount();
+        g_vita_next_step = std::chrono::steady_clock::now();
         ClockPump();
     }
     g_vita_wait_us += static_cast<unsigned long long>(

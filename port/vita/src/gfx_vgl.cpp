@@ -174,6 +174,50 @@ static constexpr bool                    kDynEnabled = false;
 // swap interval), so pictures every 2 ticks come out every 33 ms instead of whenever they finish.
 static int                               g_cadence_low = 0;
 static int                               g_swap_interval = 1;
+// What decides between 60 and 30 pictures a second. Not the smoothed picture time: that includes
+// waiting at the swap, which says nothing of what the hardware could do.
+//  - down from 60 when more than 8 of the last 60 ticks could not be shown (the game's tick ran
+//    late, or the GL thread or the GPU was still on the last picture);
+//  - back up when, at 30, a shown tick's logic, the GL thread's work on a picture and the GPU's
+//    time on it would each fit a 60th of a second with room to spare, for long enough (twice as
+//    long after each try that failed quickly).
+static std::atomic<uint32_t>             g_work_ema_us{10000}; // GL thread: a picture's start to its swap
+static std::atomic<uint32_t>             g_gpu_ema_us{10000};  // the swap call until the GPU has finished the picture
+static std::atomic<uint64_t>             g_fence_time{0};      // the swap whose picture the GPU is still on
+static std::atomic<uint32_t>             g_fence_value{0};
+static std::atomic<bool>                 g_swap_blocked{false}; // the display queue was full: leave one picture out
+static double                            g_shown_ema_us = 10000.0; // game thread: a shown tick's logic and recording
+static uint64_t                          g_miss_hist = 0;
+static int                               g_ticks_at_cadence = 0, g_promote_wait = 120, g_promote_ok = 0;
+static unsigned long long                g_promotions = 0, g_demotions = 0, g_drain_skips = 0;
+extern "C" {
+extern SceGxmNotification query_fence; // vitaGL: signalled as the GPU finishes each scene
+}
+static void GpuSample(uint64_t us) {
+    const double ema = g_gpu_ema_us.load();
+    g_gpu_ema_us.store(static_cast<uint32_t>(ema + (static_cast<double>(std::min<uint64_t>(us, 100000)) - ema) * 0.1));
+}
+// After a swap: the GPU has this picture's last scene to finish; FencePoll times it.
+static void NoteSwap(uint64_t swap_start) {
+    const uint64_t now = sceKernelGetProcessTimeWide();
+    if (now - swap_start > 5000) g_swap_blocked = true;
+    const uint64_t old = g_fence_time.exchange(0);
+    if (old != 0) GpuSample(now - old); // still on the picture before: at least this long
+    g_fence_value.store(query_fence.value);
+    g_fence_time.store(swap_start);
+}
+static void *FencePoll(void *) {
+    for (;;) {
+        sceKernelDelayThread(1000);
+        uint64_t time = g_fence_time.load();
+        if (time == 0 || query_fence.address == nullptr) continue;
+        if (static_cast<int32_t>(*query_fence.address - g_fence_value.load()) >= 0 &&
+            g_fence_time.compare_exchange_strong(time, 0)) {
+            GpuSample(sceKernelGetProcessTimeWide() - time);
+        }
+    }
+    return nullptr;
+}
 static void NoteFramePresented() {
     const uint64_t start = g_frame_start_us.exchange(0);
     if (start == 0) return;
@@ -239,6 +283,8 @@ static void GlStartWorker() {
     }
     sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_0);
     std::fprintf(stderr, "gfx: GL thread started\n");
+    pthread_t poll;
+    if (pthread_create(&poll, nullptr, FencePoll, nullptr) != 0) std::fprintf(stderr, "gfx: no GPU timing thread\n");
 }
 static void GlEnqueue(std::function<void()> job) {
     if (!g_worker_on) {
@@ -606,7 +652,13 @@ void PresentImage(VglTexture *image) {
         last_present = present_start;
     }
     DrawImageToScreen(image);
+    const uint64_t swap_start = sceKernelGetProcessTimeWide();
+    if (const uint64_t start = g_frame_start_us.load(); start != 0 && swap_start > start) {
+        const double ema = g_work_ema_us.load();
+        g_work_ema_us.store(static_cast<uint32_t>(ema + (static_cast<double>(std::min<uint64_t>(swap_start - start, 100000)) - ema) * 0.1));
+    }
     vglSwapBuffers(GL_FALSE);
+    NoteSwap(swap_start);
     if (g_gpuprof_left > 0) GpuProfMark("");
     DeleteDoomedTargets();
     S().bound_fbo = ~0u;
@@ -662,6 +714,10 @@ void PresentImage(VglTexture *image) {
             }
             std::fprintf(stderr, "%s\n", line);
         }
+        std::fprintf(stderr, "prof:   pacing: picture every %d ticks; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 13.5 / 12.5); to 60 %llu times, to 30 %llu, wait %d ticks; left out to empty the display queue %llu\n",
+                     g_cadence, g_shown_ema_us / 1000.0, g_work_ema_us.load() / 1000.0, g_gpu_ema_us.load() / 1000.0, g_promotions,
+                     g_demotions, g_promote_wait, g_drain_skips);
+        g_promotions = g_demotions = g_drain_skips = 0;
         for (auto &v : g_logic_shown_us) v = 0;
         g_shown_n = g_unshown_n = g_shown_us = g_unshown_us = g_shown_over = g_shown_max = g_why_cadence = g_why_gl = 0;
         for (auto &v : g_logic_us) v = 0;
@@ -3357,19 +3413,38 @@ void BeginRecording(RecordingKind kind) {
     if (kind == RecordingKind::Game && g_worker_on) {
         // Whether this tick's picture will be drawn, decided now so the game can leave out work only a
         // drawn picture needs (shadow volumes): due by the pacing, and the GL thread free.
-        const double ticks = g_frame_ema_us.load() / 16667.0;
-        // Up as soon as pictures take longer than the cadence allows (from 60 at once, from 30 with
-        // some slack); down only after two seconds of clear headroom, so it does not flicker between.
-        if (ticks > g_cadence + (g_cadence == 1 ? 0.0 : 0.30)) {
-            g_cadence = std::min(3, g_cadence + 1);
-            g_cadence_low = 0;
-        } else if (g_cadence > 1 && ticks < g_cadence - 1 - 0.15) {
-            if (++g_cadence_low >= 120) {
-                g_cadence--;
-                g_cadence_low = 0;
+        g_ticks_at_cadence++;
+        if (g_cadence == 1) {
+            if (g_ticks_at_cadence >= 30 && __builtin_popcountll(g_miss_hist & ((1ull << 60) - 1)) > 8) {
+                g_promote_wait = g_ticks_at_cadence < 300 ? std::min(g_promote_wait * 2, 3600) : 120;
+                g_cadence = 2;
+                g_ticks_at_cadence = 0;
+                g_promote_ok = 0;
+                g_demotions++;
             }
         } else {
-            g_cadence_low = 0;
+            // Between 30 and 20 by how long a picture takes the GL thread, the swap's wait included.
+            const double ticks = g_frame_ema_us.load() / 16683.0;
+            if (g_cadence == 2 && ticks > 2.30) {
+                g_cadence = 3;
+                g_cadence_low = 0;
+            } else if (g_cadence == 3 && ticks < 1.85) {
+                if (++g_cadence_low >= 120) {
+                    g_cadence = 2;
+                    g_cadence_low = 0;
+                }
+            } else {
+                g_cadence_low = 0;
+            }
+            const bool fits = g_shown_ema_us < 14000.0 && g_work_ema_us.load() < 13500 && g_gpu_ema_us.load() < 12500;
+            g_promote_ok = fits ? g_promote_ok + 1 : 0;
+            if (g_cadence == 2 && g_promote_ok >= g_promote_wait) {
+                g_cadence = 1;
+                g_ticks_at_cadence = 0;
+                g_promote_ok = 0;
+                g_miss_hist = 0;
+                g_promotions++;
+            }
         }
         if (g_cadence != g_swap_interval) {
             g_swap_interval = g_cadence;
@@ -3394,6 +3469,13 @@ void BeginRecording(RecordingKind kind) {
             g_tick_shown = false;
             g_late_skips++;
         }
+        // The display queue backed up at the last swap (a picture waiting on a picture): one picture
+        // left out empties it, so pictures reach the screen as soon as they are done.
+        if (g_tick_shown && g_swap_blocked.exchange(false)) {
+            g_tick_shown = false;
+            g_drain_skips++;
+        }
+        g_miss_hist = (g_miss_hist << 1) | (g_tick_shown ? 0u : 1u);
         g_rec_begin_us = now;
         // Monster shadow budget: when ticks keep ending late (the game falling behind), fewer
         // monsters cast shadow volumes; back up again once it keeps time.
@@ -3425,6 +3507,7 @@ DisplayListRef EndRecording() {
             g_rec_ema_us += (took - g_rec_ema_us) * 0.05;
             const auto us = static_cast<unsigned long long>(took);
             if (g_tick_shown) {
+                g_shown_ema_us += (took - g_shown_ema_us) * 0.05;
                 g_shown_n++;
                 g_shown_us += us;
                 g_shown_max = std::max(g_shown_max, us);
