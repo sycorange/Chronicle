@@ -21,7 +21,6 @@ extern "C" void vglSetFramebufferStoreLoadMode(GLuint id, GLboolean store, GLboo
 #include <psp2/display.h>
 #include <psp2/gxm.h>
 extern "C" void vglSetupRenderTargetScenesNum(uint8_t display_size, uint8_t fbo_size); // our vitaGL build has it
-extern "C" unsigned int vgl_dprof[8]; // our vitaGL build: glDrawElements timing
 
 #include <algorithm>
 #include <array>
@@ -63,6 +62,7 @@ static GLenum g_front_face = GL_CW;
 static const float kVolumeOffsets[] = {0.0f, 0.0f, 0.0f, 0.0f};
 // How shadow volumes pick their faces (L + R + Left cycles, testing): 0 GL culling, 1 culling done by
 // two-sided stencil ops, 2 the same with the sides swapped.
+static bool Diag(); // whether timing reports go to the log (DC_VITA_DIAG)
 static int g_volume_mode = 0; // GL culling, as the game asks
 // Shadows on or off: L + R + Left switches, and the choice is kept in ux0:data/chronicle/shadows.txt.
 static std::atomic<bool> g_shadows_on{false}; // off until asked for: they cost the most of anything
@@ -314,7 +314,7 @@ static void NoteFramePresented() {
     if (start == 0) return;
     const double took = static_cast<double>(sceKernelGetProcessTimeWide() - start);
     if (took > 70000) {
-        std::fprintf(stderr, "hitch: a picture took %.1f ms on the GL thread (render %.1f ms, the rest present and GPU)\n",
+        if (Diag()) std::fprintf(stderr, "hitch: a picture took %.1f ms on the GL thread (render %.1f ms, the rest present and GPU)\n",
                      took / 1000.0, g_frame_render_us.load() / 1000.0);
     }
     const double ema = g_frame_ema_us.load();
@@ -436,6 +436,12 @@ extern "C" void VitaLogicProf(int slot, unsigned long long us) {
     if (slot < 0 || slot >= 12) return;
     g_logic_us[slot] += us;
     if (g_tick_shown) g_logic_shown_us[slot] += us;
+}
+// Timing reports, hitch notes and frame counts go to the log only when asked for: args.txt with
+// "--env DC_VITA_DIAG=1" (read once the arguments are in).
+static bool Diag() {
+    static const bool on = std::getenv("DC_VITA_DIAG") != nullptr;
+    return on;
 }
 static inline void UseFfp() { if (g_cur_program != 0) { glUseProgram(0); g_cur_program = 0; } }
 static inline uint64_t ProfNow() { return sceKernelGetProcessTimeWide(); }
@@ -883,7 +889,7 @@ void PresentImage(VglTexture *image) {
         // A long gap between presents is a hitch (loading); say how long, to match against the log.
         static uint64_t last_present = 0;
         if (last_present != 0 && present_start - last_present > 500000) {
-            std::fprintf(stderr, "gfx: %.1f s since the last frame\n", (present_start - last_present) / 1e6);
+            if (Diag()) std::fprintf(stderr, "gfx: %.1f s since the last frame\n", (present_start - last_present) / 1e6);
         }
         last_present = present_start;
     }
@@ -911,7 +917,7 @@ void PresentImage(VglTexture *image) {
     S().prof_present_us += now - present_start;
     if (S().frames % 300 == 0 && S().frames > 0) {
         const double secs = (now - S().prof_window_start) / 1e6;
-        std::fprintf(stderr, "prof: 300 presents in %.1f s (%.1f fps); per present: canonical %.1f ms, present+swap %.1f ms, "
+        if (Diag()) std::fprintf(stderr, "prof: 300 presents in %.1f s (%.1f fps); per present: canonical %.1f ms, present+swap %.1f ms, "
                      "tick wall %.1f ms (waiting %.1f ms), game tick (logic + recording) %.1f ms over %.0f ticks (%llu skipped), %.0f commands a tick, mesh cpu %.1f ms (colour cache %.0f hits / %.0f misses), palette conversions %.1f (%.0f KB, %.1f ms), mesh vertices %.0f, fbo binds %.1f\n",
                      secs, 300 / secs, S().prof_canonical_us / 300e3, S().prof_present_us / 300e3,
                      S().prof_ticks ? g_tick_wall_us / 1000.0 / S().prof_ticks : 0.0,
@@ -925,21 +931,21 @@ void PresentImage(VglTexture *image) {
         S().prof_color_hits = S().prof_color_misses = 0;
         if (S().prof_ticks) {
             const double t = static_cast<double>(S().prof_ticks) * 1000.0;
-            std::fprintf(stderr, "prof:   per tick: endframe-to-recording-end %.2f ms, render tick %.2f ms, picks+pacing %.2f ms, "
+            if (Diag()) std::fprintf(stderr, "prof:   per tick: endframe-to-recording-end %.2f ms, render tick %.2f ms, picks+pacing %.2f ms, "
                          "present tick end %.2f ms, between frames %.2f ms\n",
                          g_prof_slots[0] / t, g_prof_slots[1] / t, g_prof_slots[2] / t, g_prof_slots[3] / t, g_prof_slots[4] / t);
         }
-        std::fprintf(stderr, "prof:   per present by kind (ms / count): draw2d %.2f/%.0f clear %.2f/%.0f blit %.2f/%.0f snapshot %.2f/%.0f mesh %.2f/%.0f meshupdate %.2f/%.0f; vbo uploads %.0f (%.0f KB), new vbos %.1f\n",
+        if (Diag()) std::fprintf(stderr, "prof:   per present by kind (ms / count): draw2d %.2f/%.0f clear %.2f/%.0f blit %.2f/%.0f snapshot %.2f/%.0f mesh %.2f/%.0f meshupdate %.2f/%.0f; vbo uploads %.0f (%.0f KB), new vbos %.1f\n",
                      g_kind_us[0] / 300e3, g_kind_n[0] / 300.0, g_kind_us[1] / 300e3, g_kind_n[1] / 300.0, g_kind_us[2] / 300e3, g_kind_n[2] / 300.0,
                      g_kind_us[3] / 300e3, g_kind_n[3] / 300.0, g_kind_us[4] / 300e3, g_kind_n[4] / 300.0, g_kind_us[5] / 300e3, g_kind_n[5] / 300.0,
                      g_upload_n / 300.0, g_upload_bytes / 300.0 / 1024, g_new_vbo_n / 300.0);
-        std::fprintf(stderr, "prof:   mesh parts per present: texture %.2f, state %.2f, uniforms %.2f, draw call %.2f, tail %.2f ms; draw2d prep %.2f, draw2d call %.2f ms, %.0f verts\n",
+        if (Diag()) std::fprintf(stderr, "prof:   mesh parts per present: texture %.2f, state %.2f, uniforms %.2f, draw call %.2f, tail %.2f ms; draw2d prep %.2f, draw2d call %.2f ms, %.0f verts\n",
                      g_sub_us[0] / 300e3, g_sub_us[1] / 300e3, g_sub_us[2] / 300e3, g_sub_us[3] / 300e3, g_sub_us[4] / 300e3,
                      g_sub_us[5] / 300e3, g_sub_us[6] / 300e3, g_d2_verts / 300.0);
         if (S().prof_ticks) {
             char line[768]; int len = std::snprintf(line, sizeof line, "prof:   logic per tick (ms):");
             for (int i = 0; i < 12; i++) len += std::snprintf(line + len, sizeof line - len, " %s %.2f%s", kLogicNames[i], g_logic_us[i] / 1000.0 / S().prof_ticks, i < 11 ? "," : "");
-            std::fprintf(stderr, "%s\n", line);
+            if (Diag()) std::fprintf(stderr, "%s\n", line);
         }
         if (g_shown_n + g_unshown_n) {
             char line[900];
@@ -952,9 +958,9 @@ void PresentImage(VglTexture *image) {
                 if (g_logic_shown_us[i] == 0) continue;
                 len += std::snprintf(line + len, sizeof line - len, " %s %.2f,", kLogicNames[i], g_logic_shown_us[i] / 1000.0 / g_shown_n);
             }
-            std::fprintf(stderr, "%s\n", line);
+            if (Diag()) std::fprintf(stderr, "%s\n", line);
         }
-        std::fprintf(stderr, "prof:   pacing: picture every %d ticks%s; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 14.0 / 15.0); to 60 %llu times, to 30 %llu, wait %d ticks; shown %d blanks after the tick, %u pictures missed their blank, %u held for it; GPU by waiting %.1f ms\n",
+        if (Diag()) std::fprintf(stderr, "prof:   pacing: picture every %d ticks%s; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 14.0 / 15.0); to 60 %llu times, to 30 %llu, wait %d ticks; shown %d blanks after the tick, %u pictures missed their blank, %u held for it; GPU by waiting %.1f ms\n",
                      g_cadence, g_allow_60 ? "" : " (30 chosen)", g_shown_ema_us / 1000.0, g_work_ema_us.load() / 1000.0,
                      g_gpu_ema_us.load() / 1000.0, g_promotions, g_demotions, g_promote_wait, g_flip_latency.load(),
                      g_flips_late.exchange(0), g_flips_held.exchange(0), g_gpu_wait_ema_us.load() / 1000.0);
@@ -971,21 +977,17 @@ void PresentImage(VglTexture *image) {
         for (auto &slot : g_prof_slots) slot = 0;
         g_tick_wall_us = 0;
         g_vita_wait_us = 0;
-        std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up; resolution %.0f%%, GPU tail %.1f ms; performance mode %d; monster shadows %d, tick %.1f ms); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_dyn_wanted.load() * 100.0, g_tail_ema_us / 1000.0, g_perf_mode ? 1 : 0, g_shadow_budget, g_late_ema / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
+        if (Diag()) std::fprintf(stderr, "prof:   %.1f side commands moved before the main image a present; picture every %d ticks (picture takes %.1f ms, %.1f ticks left out to catch up; resolution %.0f%%, GPU tail %.1f ms; performance mode %d; monster shadows %d, tick %.1f ms); mesh draws %.0f with discards, %.0f without; 2D draws joined %.0f, batches %.0f\n", g_hoisted / 300.0, g_cadence, g_frame_ema_us.load() / 1000.0, g_late_skips / 300.0, g_dyn_wanted.load() * 100.0, g_tail_ema_us / 1000.0, g_perf_mode ? 1 : 0, g_shadow_budget, g_late_ema / 1000.0, g_draws_discard / 300.0, g_draws_plain / 300.0, g_batched_draws / 300.0, g_batch_flushes / 300.0);
         g_batched_draws = g_batch_flushes = 0;
         g_draws_discard = g_draws_plain = 0;
         g_hoisted = 0;
         g_late_skips = 0;
-        std::fprintf(stderr, "prof:   mesh draw calls a present by time: <20us %.1f (%.2f ms, %.0f tris), 20-50us %.1f (%.2f ms, %.0f tris), 50-200us %.1f (%.2f ms, %.0f tris), >200us %.1f (%.2f ms, %.0f tris)\n",
+        if (Diag()) std::fprintf(stderr, "prof:   mesh draw calls a present by time: <20us %.1f (%.2f ms, %.0f tris), 20-50us %.1f (%.2f ms, %.0f tris), 50-200us %.1f (%.2f ms, %.0f tris), >200us %.1f (%.2f ms, %.0f tris)\n",
                      g_drawcall_n[0] / 300.0, g_drawcall_us[0] / 300e3, g_drawcall_tris[0] / 300.0,
                      g_drawcall_n[1] / 300.0, g_drawcall_us[1] / 300e3, g_drawcall_tris[1] / 300.0,
                      g_drawcall_n[2] / 300.0, g_drawcall_us[2] / 300e3, g_drawcall_tris[2] / 300.0,
                      g_drawcall_n[3] / 300.0, g_drawcall_us[3] / 300e3, g_drawcall_tris[3] / 300.0);
         for (int i = 0; i < 4; i++) g_drawcall_n[i] = g_drawcall_us[i] = g_drawcall_tris[i] = 0;
-        std::fprintf(stderr, "prof:   inside vitaGL's glDrawElements a present (ms): fragment program and textures %.2f, attributes %.2f, vertex program %.2f, uniforms %.2f, streams %.2f, scene start %.2f, gxm draw %.2f; %.1f calls\n",
-                     vgl_dprof[0] / 300e3, vgl_dprof[1] / 300e3, vgl_dprof[2] / 300e3, vgl_dprof[3] / 300e3, vgl_dprof[4] / 300e3,
-                     vgl_dprof[5] / 300e3, vgl_dprof[6] / 300e3, vgl_dprof[7] / 300.0);
-        for (int i = 0; i < 8; i++) vgl_dprof[i] = 0;
         {
             std::string names;
             for (const auto &[name, n] : g_snap_names) {
@@ -993,7 +995,7 @@ void PresentImage(VglTexture *image) {
                 std::snprintf(part, sizeof part, " %s %.1f", name.c_str(), n / 300.0);
                 names += part;
             }
-            std::fprintf(stderr, "prof:   snapshots a present: %.1f copied, %.1f reused (copied into:%s; again because of 2D over what is read %.1f, 3D or clears %.1f); main depth let go early %.1f\n",
+            if (Diag()) std::fprintf(stderr, "prof:   snapshots a present: %.1f copied, %.1f reused (copied into:%s; again because of 2D over what is read %.1f, 3D or clears %.1f); main depth let go early %.1f\n",
                          g_snap_copied / 300.0, g_snap_reused / 300.0, names.c_str(), g_snap_why_overlap / 300.0,
                          g_snap_why_other / 300.0, g_depth_dropped / 300.0);
             g_snap_copied = g_snap_reused = g_depth_dropped = 0;
@@ -1030,12 +1032,12 @@ void PresentImage(VglTexture *image) {
                 spare_bytes += static_cast<size_t>(spare.w) * spare.h * 4 * (spare.depth != 0 ? 2 : 1);
             for (const auto &[handle, mesh] : S().meshes)
                 for (const auto &[key, range] : mesh.ranges) meshes_bytes += static_cast<size_t>(range.color_key) * sizeof(Vertex3D);
-            std::fprintf(stderr, "gfx:   gpu: textures %.1f MB, %u targets %.1f MB, %u spares %.1f MB, mesh buffers ~%.1f MB, "
+            if (Diag()) std::fprintf(stderr, "gfx:   gpu: textures %.1f MB, %u targets %.1f MB, %u spares %.1f MB, mesh buffers ~%.1f MB, "
                          "vram free %.1f MB\n", texture_bytes / 1048576.0, static_cast<unsigned>(targets), target_bytes / 1048576.0,
                          static_cast<unsigned>(g_spare_targets.size()), spare_bytes / 1048576.0, meshes_bytes / 1048576.0,
                          vglMemFree(VGL_MEM_VRAM) / 1048576.0);
         }
-        std::fprintf(stderr, "gfx:   meshes since last: %llu plain, %llu prog0, %llu skinned skipped\n",
+        if (Diag()) std::fprintf(stderr, "gfx:   meshes since last: %llu plain, %llu prog0, %llu skinned skipped\n",
                      static_cast<unsigned long long>(S().mesh_draws), static_cast<unsigned long long>(S().prog0_draws),
                      static_cast<unsigned long long>(S().skinned_skipped));
         S().mesh_draws = S().prog0_draws = S().skinned_skipped = 0;
@@ -3678,7 +3680,7 @@ void BeginRecording(RecordingKind kind) {
         static unsigned long long last_logic[12] = {};
         const uint64_t gap = g_last_begin_us != 0 ? S().prof_record_start - g_last_begin_us : 0;
         if (gap > 45000) {
-            std::fprintf(stderr, "hitch: a game tick took %.1f ms (town loop %.1f, town draw %.1f, move %.1f, recording %.1f; waited for the GL thread %.1f ms; %llu KB uploaded, %llu textures/targets made)\n",
+            if (Diag()) std::fprintf(stderr, "hitch: a game tick took %.1f ms (town loop %.1f, town draw %.1f, move %.1f, recording %.1f; waited for the GL thread %.1f ms; %llu KB uploaded, %llu textures/targets made)\n",
                          gap / 1000.0, (g_logic_us[0] >= last_logic[0] ? g_logic_us[0] - last_logic[0] : g_logic_us[0]) / 1000.0, (g_logic_us[5] >= last_logic[5] ? g_logic_us[5] - last_logic[5] : g_logic_us[5]) / 1000.0,
                          (g_logic_us[1] >= last_logic[1] ? g_logic_us[1] - last_logic[1] : g_logic_us[1]) / 1000.0, (g_logic_us[8] >= last_logic[8] ? g_logic_us[8] - last_logic[8] : g_logic_us[8]) / 1000.0, g_tick_drain_us / 1000.0,
                          g_tick_upload_bytes / 1024, g_tick_creates);

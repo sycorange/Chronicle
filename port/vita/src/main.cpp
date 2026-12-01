@@ -31,6 +31,9 @@
 
 #include "vita_memory.hpp"
 
+// The build named in the logs.
+#define VITA_BUILD_TAG "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v119: release candidate)"
+
 // The rear touchpad stands in for the buttons the Vita lacks: its top left is L2 (the camera behind
 // the player, in a dungeon), its top right R2 (the first-person look). Only the top half counts, so
 // holding the Vita presses nothing. Read with the pad, each pad read.
@@ -99,7 +102,7 @@ void MemoryLogger() {
     if (log == nullptr) {
         return;
     }
-    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v118: menu picture, haze, quicker start). Newlib heap: %d MB.\n",
+    std::fprintf(log, VITA_BUILD_TAG ". Newlib heap: %d MB.\n",
                  _newlib_heap_size_user / (1024 * 1024));
     unsigned seconds = 0;
     while (g_running.load()) {
@@ -139,6 +142,7 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
     if (std::FILE *fresh = std::fopen(log_path.c_str(), "w")) std::fclose(fresh);
     std::freopen(log_path.c_str(), "a", stdout);
     std::freopen(log_path.c_str(), "a", stderr);
+    std::fprintf(stderr, VITA_BUILD_TAG "\n");
     // Buffered, and written out by a thread twice a second: every unbuffered line was its own write
     // to the memory card, and a burst of them (the profile report) held up a frame.
     static char out_buffer[32 * 1024], err_buffer[64 * 1024];
@@ -152,14 +156,9 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
         }
     }).detach();
 
-    std::thread memory_logger(MemoryLogger);
-
     // The PC port keeps up to 64 MB of decoded PNGs to skip decoding a texture twice; on the Vita that
     // memory is worth more than the time. args.txt can turn it back on with --env DC_PNG_CACHE=1.
     setenv("DC_PNG_CACHE", "0", 0);
-    // Load timing in the log, to find what makes area changes slow.
-    setenv("DC_PERF_TRANSITIONS", "1", 0);
-    setenv("DC_PERF_GAME_PHASES", "1", 0); // shadow volume and town draw timing
 
     // The engine's paths treat "ux0:..." as relative and prefix the working directory (app0:), so
     // the game runs inside kRoot and names its folders relative to it.
@@ -196,6 +195,15 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
     }
     args.push_back(nullptr);
 
+    // Diagnostics are asked for in args.txt ("--env DC_VITA_DIAG=1"): memlog.txt, load and draw
+    // timing, the renderer's reports. Without it the log holds the start-up and any errors.
+    std::thread memory_logger;
+    if (std::getenv("DC_VITA_DIAG") != nullptr) {
+        setenv("DC_PERF_TRANSITIONS", "1", 0);
+        setenv("DC_PERF_GAME_PHASES", "1", 0);
+        memory_logger = std::thread(MemoryLogger);
+    }
+
     char cwd[256] = {};
     std::fprintf(stderr, "vita: working directory %s, data in %s\n", getcwd(cwd, sizeof(cwd)) ? cwd : "?",
                  data.c_str());
@@ -204,7 +212,7 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
     std::fprintf(stderr, "vita: game returned %d\n", result);
 
     g_running.store(false);
-    memory_logger.join();
+    if (memory_logger.joinable()) memory_logger.join();
     sceKernelExitProcess(result);
     return result;
 }
