@@ -734,6 +734,127 @@ void DumpTarget(VglTexture *image, const char *name) {
     std::fprintf(stderr, "gfx: wrote %s (%dx%d)\n", path, w, h);
 }
 
+// A short message over the picture for a couple of seconds after a setting's shortcut, so the
+// change shows on the screen. GL thread only: set where the shortcuts are read, drawn at the present.
+struct ToastGlyph {
+    char        c;
+    const char *rows[7];
+};
+static const ToastGlyph kToastFont[] = {
+    {'A', {"01110", "10001", "10001", "11111", "10001", "10001", "10001"}},
+    {'B', {"11110", "10001", "10001", "11110", "10001", "10001", "11110"}},
+    {'C', {"01110", "10001", "10000", "10000", "10000", "10001", "01110"}},
+    {'D', {"11110", "10001", "10001", "10001", "10001", "10001", "11110"}},
+    {'E', {"11111", "10000", "10000", "11110", "10000", "10000", "11111"}},
+    {'F', {"11111", "10000", "10000", "11110", "10000", "10000", "10000"}},
+    {'G', {"01110", "10001", "10000", "10111", "10001", "10001", "01111"}},
+    {'H', {"10001", "10001", "10001", "11111", "10001", "10001", "10001"}},
+    {'I', {"01110", "00100", "00100", "00100", "00100", "00100", "01110"}},
+    {'J', {"00111", "00010", "00010", "00010", "00010", "10010", "01100"}},
+    {'K', {"10001", "10010", "10100", "11000", "10100", "10010", "10001"}},
+    {'L', {"10000", "10000", "10000", "10000", "10000", "10000", "11111"}},
+    {'M', {"10001", "11011", "10101", "10101", "10001", "10001", "10001"}},
+    {'N', {"10001", "11001", "10101", "10011", "10001", "10001", "10001"}},
+    {'O', {"01110", "10001", "10001", "10001", "10001", "10001", "01110"}},
+    {'P', {"11110", "10001", "10001", "11110", "10000", "10000", "10000"}},
+    {'Q', {"01110", "10001", "10001", "10001", "10101", "10010", "01101"}},
+    {'R', {"11110", "10001", "10001", "11110", "10100", "10010", "10001"}},
+    {'S', {"01111", "10000", "10000", "01110", "00001", "00001", "11110"}},
+    {'T', {"11111", "00100", "00100", "00100", "00100", "00100", "00100"}},
+    {'U', {"10001", "10001", "10001", "10001", "10001", "10001", "01110"}},
+    {'V', {"10001", "10001", "10001", "10001", "10001", "01010", "00100"}},
+    {'W', {"10001", "10001", "10001", "10101", "10101", "11011", "10001"}},
+    {'X', {"10001", "10001", "01010", "00100", "01010", "10001", "10001"}},
+    {'Y', {"10001", "10001", "01010", "00100", "00100", "00100", "00100"}},
+    {'Z', {"11111", "00001", "00010", "00100", "01000", "10000", "11111"}},
+    {'0', {"01110", "10001", "10011", "10101", "11001", "10001", "01110"}},
+    {'1', {"00100", "01100", "00100", "00100", "00100", "00100", "01110"}},
+    {'2', {"01110", "10001", "00001", "00010", "00100", "01000", "11111"}},
+    {'3', {"11110", "00001", "00001", "01110", "00001", "00001", "11110"}},
+    {'4', {"00010", "00110", "01010", "10010", "11111", "00010", "00010"}},
+    {'5', {"11111", "10000", "11110", "00001", "00001", "10001", "01110"}},
+    {'6', {"00110", "01000", "10000", "11110", "10001", "10001", "01110"}},
+    {'7', {"11111", "00001", "00010", "00100", "01000", "01000", "01000"}},
+    {'8', {"01110", "10001", "10001", "01110", "10001", "10001", "01110"}},
+    {'9', {"01110", "10001", "10001", "01111", "00001", "00010", "01100"}},
+    {':', {"00000", "00100", "00100", "00000", "00100", "00100", "00000"}},
+    {'%', {"11001", "11010", "00010", "00100", "01000", "01011", "10011"}},
+    {'-', {"00000", "00000", "00000", "11111", "00000", "00000", "00000"}},
+};
+static char     g_toast_text[41] = "";
+static uint64_t g_toast_until = 0;
+static GLuint   g_toast_gl = 0;
+static bool     g_toast_dirty = false;
+static void ShowToast(const char *text) {
+    std::snprintf(g_toast_text, sizeof g_toast_text, "%s", text);
+    g_toast_until = sceKernelGetProcessTimeWide() + 2500000;
+    g_toast_dirty = true;
+}
+static void DrawToast() {
+    if (g_toast_until == 0) return;
+    if (sceKernelGetProcessTimeWide() > g_toast_until) {
+        g_toast_until = 0;
+        return;
+    }
+    constexpr int kW = 256, kH = 16, kPad = 4;
+    const int     length = static_cast<int>(std::strlen(g_toast_text));
+    if (length == 0) return;
+    const int box_w = kPad * 2 + length * 6 - 1, box_h = kPad * 2 + 7;
+    if (g_toast_gl == 0) {
+        glGenTextures(1, &g_toast_gl);
+        g_toast_dirty = true;
+    }
+    glBindTexture(GL_TEXTURE_2D, g_toast_gl);
+    if (g_toast_dirty) {
+        static uint32_t pixels[kW * kH];
+        for (uint32_t &pixel : pixels) pixel = 0xB0000000u; // black, mostly opaque (bytes R G B A)
+        for (int i = 0; i < length; i++) {
+            const ToastGlyph *glyph = nullptr;
+            for (const ToastGlyph &known : kToastFont) {
+                if (known.c == g_toast_text[i]) glyph = &known;
+            }
+            if (glyph == nullptr) continue; // a space, or a character the font lacks
+            for (int row = 0; row < 7; row++) {
+                for (int column = 0; column < 5; column++) {
+                    if (glyph->rows[row][column] == '1') pixels[(kPad + row) * kW + kPad + i * 6 + column] = 0xFFFFFFFFu;
+                }
+            }
+        }
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kW, kH, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        g_toast_dirty = false;
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    const float scale = 3.0f;
+    const float w = box_w * scale, h = box_h * scale;
+    const float x0 = (kScreenWidth - w) / 2.0f, y0 = kScreenHeight - h - 28.0f, x1 = x0 + w, y1 = y0 + h;
+    const float u1 = static_cast<float>(box_w) / kW, v1 = static_cast<float>(box_h) / kH;
+    const float positions[] = {x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y0, 0, x1, y1, 0, x0, y1, 0};
+    const float uvs[] = {0, 0, u1, 0, u1, v1, 0, 0, u1, v1, 0, v1};
+    static const uint8_t white[24] = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+                                      255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glDepthMask(GL_FALSE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glEnable(GL_TEXTURE_2D);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glVertexPointer(3, GL_FLOAT, 0, positions);
+    glColorPointer(4, GL_UNSIGNED_BYTE, 0, white);
+    glTexCoordPointer(2, GL_FLOAT, 0, uvs);
+    UseFfp();
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_BLEND);
+}
+
 // Shows an image (a tick's or a display render's) on the screen.
 void PresentImage(VglTexture *image) {
     TraceFirst("Present", g_trace_present);
@@ -750,6 +871,7 @@ void PresentImage(VglTexture *image) {
         last_present = present_start;
     }
     DrawImageToScreen(image);
+    DrawToast();
     const uint64_t swap_start = sceKernelGetProcessTimeWide();
     if (const uint64_t start = g_frame_start_us.load(); start != 0 && swap_start > start) {
         const double ema = g_work_ema_us.load();
@@ -3526,6 +3648,21 @@ void BeginRecording(RecordingKind kind) {
     if (kind == RecordingKind::Game && g_worker_on) {
         // Whether this tick's picture will be drawn, decided now so the game can leave out work only a
         // drawn picture needs (shadow volumes): due by the pacing, and the GL thread free.
+        {
+            // A load (a new area): it starts at 30 and may try 60 after two seconds of room, whatever
+            // the last area made of the wait.
+            static uint64_t last_begin = 0;
+            const uint64_t  begin_now = sceKernelGetProcessTimeWide();
+            if (last_begin != 0 && begin_now - last_begin > 500000) {
+                if (g_cadence == 1) {
+                    g_cadence = 2;
+                    g_ticks_at_cadence = 0;
+                }
+                g_promote_wait = 120;
+                g_promote_ok = 0;
+            }
+            last_begin = begin_now;
+        }
         g_ticks_at_cadence++;
         g_tick_vcount = sceDisplayGetVcount();
         const bool struggling = g_flip_struggling.exchange(false);
@@ -3725,6 +3862,7 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                     index++;
                 }
                 BindTarget(Resolve(kMainTarget));
+                ShowToast("SCREENSHOT SAVED");
             }
             combo_was_down = combo_down;
             static bool winding_was_down = false;
@@ -3734,6 +3872,7 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 g_shadows_on = !g_shadows_on;
                 SaveShadowsSetting();
                 std::fprintf(stderr, "gfx: shadows now %s (tick %d)\n", g_shadows_on ? "on" : "off", g_canonical_renders);
+                ShowToast(g_shadows_on ? "SHADOWS: ON" : "SHADOWS: OFF");
             }
             winding_was_down = winding_down;
             static bool aspect_was_down = false;
@@ -3744,6 +3883,7 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 SaveAspectSetting();
                 S().bound_fbo = ~0u;
                 std::fprintf(stderr, "gfx: picture now %s (tick %d)\n", g_wide ? "wide" : "4:3", g_canonical_renders);
+                ShowToast(g_wide ? "PICTURE: WIDE" : "PICTURE: 4:3");
             }
             aspect_was_down = aspect_down;
             static bool fps_was_down = false;
@@ -3753,6 +3893,7 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 g_allow_60 = !g_allow_60;
                 SaveFpsSetting();
                 std::fprintf(stderr, "gfx: frame rate now %s (tick %d)\n", g_allow_60 ? "60 where possible" : "30", g_canonical_renders);
+                ShowToast(g_allow_60 ? "FRAME RATE: 60 WHERE POSSIBLE" : "FRAME RATE: 30");
             }
             fps_was_down = fps_down;
             // Experiments: L + R + Up cycles; every 2 s the pictures a second under the one running.
@@ -3766,6 +3907,7 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 g_perf_mode = !g_perf_mode;
                 SavePerfSetting();
                 std::fprintf(stderr, "gfx: performance mode now %s (tick %d)\n", g_perf_mode ? "on" : "off", g_canonical_renders);
+                ShowToast(g_perf_mode ? "PERFORMANCE MODE: ON" : "PERFORMANCE MODE: OFF");
                 exp_window = exp_now;
                 exp_pictures = 0;
             }
