@@ -32,7 +32,7 @@
 #include "vita_memory.hpp"
 
 // The build named in the logs.
-#define VITA_BUILD_TAG "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v119: release candidate)"
+#define VITA_BUILD_TAG "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v120: release candidate, new LiveArea)"
 
 // The rear touchpad stands in for the buttons the Vita lacks: its top left is L2 (the camera behind
 // the player, in a dungeon), its top right R2 (the first-person look). Only the top half counts, so
