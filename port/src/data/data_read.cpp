@@ -2,6 +2,7 @@
 #include "language.h"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -378,6 +379,16 @@ std::string IndexedPath(const IndexedFile &file) {
 } // namespace
 
 void DataReadIndex() {
+#ifdef __vita__
+    const auto vita_start = std::chrono::steady_clock::now();
+    struct VitaDone {
+        std::chrono::steady_clock::time_point start;
+        ~VitaDone() {
+            std::fprintf(stderr, "startup: data indexed in %.0f ms\n",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+    } vita_done{vita_start};
+#endif
     data_generation.fetch_add(1, std::memory_order_relaxed);
     ResetMetadataSnapshots();
     const fs::path &root = PathsDataRoot();

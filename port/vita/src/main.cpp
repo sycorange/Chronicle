@@ -99,7 +99,7 @@ void MemoryLogger() {
     if (log == nullptr) {
         return;
     }
-    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v115: messages, 60 after a load). Newlib heap: %d MB.\n",
+    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v116: short logos, start-up timing). Newlib heap: %d MB.\n",
                  _newlib_heap_size_user / (1024 * 1024));
     unsigned seconds = 0;
     while (g_running.load()) {
@@ -134,7 +134,10 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
 
     mkdir(kRoot, 0777);
     std::string log_path = std::string(kRoot) + "/log.txt";
-    std::freopen(log_path.c_str(), "w", stdout);
+    // Emptied first, then both streams append: a stream opened to write from the start wrote over
+    // the other's first lines (the start-up's).
+    if (std::FILE *fresh = std::fopen(log_path.c_str(), "w")) std::fclose(fresh);
+    std::freopen(log_path.c_str(), "a", stdout);
     std::freopen(log_path.c_str(), "a", stderr);
     // Buffered, and written out by a thread twice a second: every unbuffered line was its own write
     // to the memory card, and a burst of them (the profile report) held up a frame.
@@ -196,6 +199,7 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
     char cwd[256] = {};
     std::fprintf(stderr, "vita: working directory %s, data in %s\n", getcwd(cwd, sizeof(cwd)) ? cwd : "?",
                  data.c_str());
+    std::fprintf(stderr, "startup: the game's main begins %.0f ms after the process started\n", sceKernelGetProcessTimeWide() / 1000.0);
     const int result = run(static_cast<int>(args.size()) - 1, args.data());
     std::fprintf(stderr, "vita: game returned %d\n", result);
 

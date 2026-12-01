@@ -124,6 +124,16 @@ void Forget(State &state) {
 }
 
 void LoadIndex(State &state) {
+#ifdef __vita__
+    const auto vita_start = std::chrono::steady_clock::now();
+    struct VitaDone {
+        std::chrono::steady_clock::time_point start;
+        ~VitaDone() {
+            std::fprintf(stderr, "startup: models.json read and parsed in %.0f ms\n",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+    } vita_done{vita_start};
+#endif
     // Indexing the data reads it anew; what was read from it before may be stale.
     Forget(state);
     state.indexed = true;
