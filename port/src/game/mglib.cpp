@@ -586,6 +586,10 @@ void MGEndFrame() {
         g_vita_step_vcount = sceDisplayGetVcount();
         g_vita_next_step = std::chrono::steady_clock::now();
         ClockPump();
+    } else if (mgWaitVSync) {
+        // A late tick still pumps the clock once: the pump is where the pad is read, and a screen
+        // that waits for the sync (the menus) lost its input while no tick came in early.
+        ClockPump();
     }
     g_vita_wait_us += static_cast<unsigned long long>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - wait_start).count());

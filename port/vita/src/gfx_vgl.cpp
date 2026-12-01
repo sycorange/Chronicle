@@ -322,6 +322,8 @@ static void NoteFramePresented() {
     // The GPU's tail: the time from the end of issuing to the picture's present.
     const double tail = std::max(0.0, took - static_cast<double>(g_frame_render_us.load()));
     g_tail_ema_us += (tail - g_tail_ema_us) * 0.1;
+    // A stall (a load, textures arriving) says nothing about the scene: the resolution waits it out.
+    if (took > 70000) g_dyn_hold = std::max(g_dyn_hold, 45);
     // Dynamic resolution, by the GPU's measured time for a picture: fewer pixels while it cannot
     // finish one in its slot (two blanks at 30, one at 60), back up when it has room. Performance
     // mode only.
@@ -334,14 +336,18 @@ static void NoteFramePresented() {
         const double gpu = g_gpu_ema_us.load();
         const bool   sixty = g_cadence_now.load() == 1;
         const double high = sixty ? 13000.0 : 29000.0, low = sixty ? 10500.0 : 22000.0;
-        if (gpu > high && dyn > kDynMin + 0.001f) {
-            dyn = std::max(kDynMin, dyn - 0.05f);
+        // 60 is only worth a little softness: it gives up no more than a fifth of the resolution.
+        const float floor = sixty ? 0.80f : kDynMin;
+        if (gpu > high && dyn > floor + 0.001f) {
+            dyn = std::max(floor, dyn - 0.05f);
             g_dyn_wanted.store(dyn);
-            g_dyn_hold = 20;
+            g_dyn_hold = sixty ? 40 : 20; // counted in pictures: the same time at either rate
         } else if (gpu < low && dyn < 0.999f) {
-            dyn = std::min(1.0f, dyn + 0.05f);
+            // With lots of room (a heavy view left for an interior) it comes back quickly.
+            const bool roomy = !sixty && gpu < 14000.0;
+            dyn = std::min(1.0f, dyn + (roomy ? 0.15f : 0.05f));
             g_dyn_wanted.store(dyn);
-            g_dyn_hold = 60;
+            g_dyn_hold = sixty ? 120 : roomy ? 30 : 60;
         }
     }
 }
@@ -3690,7 +3696,8 @@ void BeginRecording(RecordingKind kind) {
                 g_cadence_low = 0;
             }
             const bool fits = g_allow_60 && g_shown_ema_us < 14000.0 && g_work_ema_us.load() < 14000 &&
-                              g_gpu_ema_us.load() < (g_perf_mode ? 15000u : 13500u); // performance mode: the resolution gives way
+                              g_gpu_ema_us.load() < (g_perf_mode ? 15000u : 13500u) && // performance mode: the resolution gives way
+                              g_dyn_wanted.load() > 0.999f; // judged at full resolution, or 60 and the resolution chase each other
             g_promote_ok = fits ? g_promote_ok + 1 : 0;
             if (g_cadence == 2 && g_promote_ok >= g_promote_wait) {
                 g_cadence = 1;
