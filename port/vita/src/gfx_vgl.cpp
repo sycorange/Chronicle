@@ -192,7 +192,7 @@ static int                               g_ticks_at_cadence = 0, g_promote_wait 
 static unsigned long long                g_promotions = 0, g_demotions = 0;
 // 60 pictures a second where the hardware manages it, or always 30: L + R + Down switches, kept in fps.txt.
 static std::atomic<bool>                 g_allow_60{true};
-static const char *const kFpsFile = "ux0:data/chronicle/fps.txt";
+static const char *const kFpsFile = "ux0:data/chronicle/framerate.txt";
 static void LoadFpsSetting() {
     if (std::FILE *file = std::fopen(kFpsFile, "r")) {
         char text[8] = {};
