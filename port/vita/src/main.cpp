@@ -99,7 +99,7 @@ void MemoryLogger() {
     if (log == nullptr) {
         return;
     }
-    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v113: cheaper shadows, no fast-forward). Newlib heap: %d MB.\n",
+    std::fprintf(log, "Chronicle on PS Vita, build " __DATE__ " " __TIME__ " (v114: resolution follows the GPU). Newlib heap: %d MB.\n",
                  _newlib_heap_size_user / (1024 * 1024));
     unsigned seconds = 0;
     while (g_running.load()) {

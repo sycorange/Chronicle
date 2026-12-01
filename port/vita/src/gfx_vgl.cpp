@@ -171,8 +171,9 @@ static thread_local float                t_dyn = 1.0f;
 static double                            g_tail_ema_us = 0.0;
 static int                               g_dyn_hold = 0;
 static constexpr float                   kDynMin = 0.70f;
-// Off for now: the GPU's tail swung from under 1 ms to 15 ms at the same scale, so it did not steer it.
-static constexpr bool                    kDynEnabled = false;
+// Steered by the GPU's time for a picture (the fence), not the tail the GL thread sees, which swung
+// from under 1 ms to 15 ms at the same scale.
+static constexpr bool                    kDynEnabled = true;
 // Even pacing: each picture stays on screen for the cadence's number of vertical blanks (vitaGL's
 // swap interval), so pictures every 2 ticks come out every 33 ms instead of whenever they finish.
 static int                               g_cadence_low = 0;
@@ -321,19 +322,26 @@ static void NoteFramePresented() {
     // The GPU's tail: the time from the end of issuing to the picture's present.
     const double tail = std::max(0.0, took - static_cast<double>(g_frame_render_us.load()));
     g_tail_ema_us += (tail - g_tail_ema_us) * 0.1;
-    if (!kDynEnabled) {
+    // Dynamic resolution, by the GPU's measured time for a picture: fewer pixels while it cannot
+    // finish one in its slot (two blanks at 30, one at 60), back up when it has room. Performance
+    // mode only.
+    if (!kDynEnabled || !g_perf_mode) {
+        if (g_dyn_wanted.load() < 0.999f) g_dyn_wanted.store(1.0f);
     } else if (g_dyn_hold > 0) {
         g_dyn_hold--;
     } else {
-        float dyn = g_dyn_wanted.load();
-        if (g_tail_ema_us > 5000.0 && dyn > kDynMin + 0.001f) {
+        float        dyn = g_dyn_wanted.load();
+        const double gpu = g_gpu_ema_us.load();
+        const bool   sixty = g_cadence_now.load() == 1;
+        const double high = sixty ? 13000.0 : 29000.0, low = sixty ? 10500.0 : 22000.0;
+        if (gpu > high && dyn > kDynMin + 0.001f) {
             dyn = std::max(kDynMin, dyn - 0.05f);
             g_dyn_wanted.store(dyn);
-            g_dyn_hold = 30;
-        } else if (g_tail_ema_us < 1500.0 && dyn < 0.999f) {
+            g_dyn_hold = 20;
+        } else if (gpu < low && dyn < 0.999f) {
             dyn = std::min(1.0f, dyn + 0.05f);
             g_dyn_wanted.store(dyn);
-            g_dyn_hold = 90;
+            g_dyn_hold = 60;
         }
     }
 }
@@ -807,7 +815,7 @@ void PresentImage(VglTexture *image) {
             }
             std::fprintf(stderr, "%s\n", line);
         }
-        std::fprintf(stderr, "prof:   pacing: picture every %d ticks%s; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 14.0 / 13.5); to 60 %llu times, to 30 %llu, wait %d ticks; shown %d blanks after the tick, %u pictures missed their blank, %u held for it; GPU by waiting %.1f ms\n",
+        std::fprintf(stderr, "prof:   pacing: picture every %d ticks%s; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 14.0 / 15.0); to 60 %llu times, to 30 %llu, wait %d ticks; shown %d blanks after the tick, %u pictures missed their blank, %u held for it; GPU by waiting %.1f ms\n",
                      g_cadence, g_allow_60 ? "" : " (30 chosen)", g_shown_ema_us / 1000.0, g_work_ema_us.load() / 1000.0,
                      g_gpu_ema_us.load() / 1000.0, g_promotions, g_demotions, g_promote_wait, g_flip_latency.load(),
                      g_flips_late.exchange(0), g_flips_held.exchange(0), g_gpu_wait_ema_us.load() / 1000.0);
@@ -2799,6 +2807,8 @@ bool          VitaTickShown() { return g_shadows_on && (!g_worker_on || g_tick_s
 // Whether this tick's picture will be drawn at all (its recording is dropped otherwise).
 bool          VitaTickDrawn() { return !g_worker_on || g_tick_shown; }
 bool          VitaPerfMode() { return g_perf_mode; }
+// Whether this tick's draws are thrown away (its picture is not drawn): callers can skip preparing them.
+bool          VitaDropDraws() { return g_drop_recording; }
 int           VitaShadowBudget() { return g_shadow_budget; }
 void          SetRenderTarget(TextureHandle target) { g_api_target = target; }
 TextureHandle CurrentRenderTarget() { return g_api_target; }
@@ -3542,7 +3552,8 @@ void BeginRecording(RecordingKind kind) {
             } else {
                 g_cadence_low = 0;
             }
-            const bool fits = g_allow_60 && g_shown_ema_us < 14000.0 && g_work_ema_us.load() < 14000 && g_gpu_ema_us.load() < 13500;
+            const bool fits = g_allow_60 && g_shown_ema_us < 14000.0 && g_work_ema_us.load() < 14000 &&
+                              g_gpu_ema_us.load() < (g_perf_mode ? 15000u : 13500u); // performance mode: the resolution gives way
             g_promote_ok = fits ? g_promote_ok + 1 : 0;
             if (g_cadence == 2 && g_promote_ok >= g_promote_wait) {
                 g_cadence = 1;
