@@ -18,6 +18,7 @@
 extern "C" void vglSetFramebufferStoreLoadMode(GLuint id, GLboolean store, GLboolean load);
 #include <psp2/kernel/processmgr.h>
 #include <psp2/ctrl.h>
+#include <psp2/display.h>
 #include <psp2/gxm.h>
 extern "C" void vglSetupRenderTargetScenesNum(uint8_t display_size, uint8_t fbo_size); // our vitaGL build has it
 extern "C" unsigned int vgl_dprof[8]; // our vitaGL build: glDrawElements timing
@@ -185,11 +186,41 @@ static std::atomic<uint32_t>             g_work_ema_us{10000}; // GL thread: a p
 static std::atomic<uint32_t>             g_gpu_ema_us{10000};  // the swap call until the GPU has finished the picture
 static std::atomic<uint64_t>             g_fence_time{0};      // the swap whose picture the GPU is still on
 static std::atomic<uint32_t>             g_fence_value{0};
-static std::atomic<bool>                 g_swap_blocked{false}; // the display queue was full: leave one picture out
 static double                            g_shown_ema_us = 10000.0; // game thread: a shown tick's logic and recording
 static uint64_t                          g_miss_hist = 0;
 static int                               g_ticks_at_cadence = 0, g_promote_wait = 120, g_promote_ok = 0;
-static unsigned long long                g_promotions = 0, g_demotions = 0, g_drain_skips = 0;
+static unsigned long long                g_promotions = 0, g_demotions = 0;
+// 60 pictures a second where the hardware manages it, or always 30: L + R + Down switches, kept in fps.txt.
+static std::atomic<bool>                 g_allow_60{true};
+static const char *const kFpsFile = "ux0:data/chronicle/fps.txt";
+static void LoadFpsSetting() {
+    if (std::FILE *file = std::fopen(kFpsFile, "r")) {
+        char text[8] = {};
+        std::fgets(text, sizeof text, file);
+        std::fclose(file);
+        g_allow_60 = text[0] != '3';
+    }
+    std::fprintf(stderr, "gfx: frame rate %s (L + R + Down switches)\n", g_allow_60 ? "60 where possible" : "30");
+}
+static void SaveFpsSetting() {
+    if (std::FILE *file = std::fopen(kFpsFile, "w")) {
+        std::fputs(g_allow_60 ? "60\n" : "30\n", file);
+        std::fclose(file);
+    }
+}
+// Even pictures: each tick's picture is shown a fixed number of vertical blanks after the tick began
+// (g_flip_latency), not whenever it happens to be done. vitaGL's display queue calls FlipHold before
+// it shows a picture; it waits there for the blank before the picture's. The latency follows how
+// early the GPU finishes: up when pictures miss their blank, down when all have a blank to spare.
+static std::atomic<int>                  g_flip_latency{2};
+static std::atomic<int>                  g_cadence_now{1};
+static std::atomic<bool>                 g_flip_struggling{false}; // pictures miss their blank at the longest latency
+static std::atomic<int>                  g_flip_ring[8];
+static std::atomic<unsigned>             g_flip_w{0}, g_flip_r{0};
+static std::atomic<int>                  g_fence_target{0};
+static std::atomic<unsigned>             g_flips_late{0}, g_flips_held{0};
+static int                               g_tick_vcount = 0;   // game thread: the blank this tick began on
+static int                               g_gl_flip_target = 0; // GL thread: the blank the picture in hand is for
 extern "C" {
 extern SceGxmNotification query_fence; // vitaGL: signalled as the GPU finishes each scene
 }
@@ -197,23 +228,77 @@ static void GpuSample(uint64_t us) {
     const double ema = g_gpu_ema_us.load();
     g_gpu_ema_us.store(static_cast<uint32_t>(ema + (static_cast<double>(std::min<uint64_t>(us, 100000)) - ema) * 0.1));
 }
+// Before a swap: the blank its picture is for (0: as soon as it is done), read back by FlipHold.
+static void PushFlipTarget(int target) {
+    const unsigned w = g_flip_w.load();
+    g_flip_ring[w & 7].store(target);
+    g_flip_w.store(w + 1);
+}
+// vitaGL's display queue thread, as a finished picture is about to be shown at the next blank.
+static void FlipHold(void *) {
+    const unsigned r = g_flip_r.load();
+    if (r == g_flip_w.load()) return;
+    const int target = g_flip_ring[r & 7].load();
+    g_flip_r.store(r + 1);
+    if (target == 0) return;
+    int ahead = target - 1 - sceDisplayGetVcount();
+    if (ahead > 0 && ahead <= 4) {
+        g_flips_held++;
+        for (int waits = 0; waits < 4 && sceDisplayGetVcount() < target - 1; waits++) sceDisplayWaitVblankStart();
+    }
+}
 // After a swap: the GPU has this picture's last scene to finish; FencePoll times it.
-static void NoteSwap(uint64_t swap_start) {
+static void NoteSwap(uint64_t swap_start, int target) {
     const uint64_t now = sceKernelGetProcessTimeWide();
-    if (now - swap_start > 5000) g_swap_blocked = true;
     const uint64_t old = g_fence_time.exchange(0);
     if (old != 0) GpuSample(now - old); // still on the picture before: at least this long
     g_fence_value.store(query_fence.value);
+    g_fence_target.store(target);
     g_fence_time.store(swap_start);
 }
+// How long before its blank each picture was done, and the latency from that.
+static void NoteFlipMargin(int64_t margin_us) {
+    static uint32_t late_hist = 0;
+    static int      window = 0;
+    static int64_t  least = INT64_MAX;
+    const bool late = margin_us < 1500;
+    if (late) g_flips_late++;
+    late_hist = (late_hist << 1) | (late ? 1u : 0u);
+    least = std::min(least, margin_us);
+    window++;
+    if (__builtin_popcount(late_hist & 0x3FFFFFFFu) >= 3) {
+        const int cap = g_cadence_now.load() == 1 ? 3 : 4;
+        if (g_flip_latency.load() < cap) g_flip_latency++;
+        else g_flip_struggling = true;
+        late_hist = 0;
+        window = 0;
+        least = INT64_MAX;
+    } else if (window >= 120) {
+        if (least > 16683 + 4000 && g_flip_latency.load() > 2) g_flip_latency--;
+        window = 0;
+        least = INT64_MAX;
+    }
+}
 static void *FencePoll(void *) {
+    int      last_vcount = 0;
+    uint64_t last_blank_us = 0;
     for (;;) {
         sceKernelDelayThread(1000);
+        const uint64_t now = sceKernelGetProcessTimeWide();
+        const int      vcount = sceDisplayGetVcount();
+        if (vcount != last_vcount) {
+            last_vcount = vcount;
+            last_blank_us = now;
+        }
         uint64_t time = g_fence_time.load();
         if (time == 0 || query_fence.address == nullptr) continue;
         if (static_cast<int32_t>(*query_fence.address - g_fence_value.load()) >= 0 &&
             g_fence_time.compare_exchange_strong(time, 0)) {
-            GpuSample(sceKernelGetProcessTimeWide() - time);
+            GpuSample(now - time);
+            const int target = g_fence_target.load();
+            if (target != 0 && target - vcount < 16 && vcount - target < 16) {
+                NoteFlipMargin(static_cast<int64_t>(target - vcount) * 16683 - static_cast<int64_t>(now - last_blank_us));
+            }
         }
     }
     return nullptr;
@@ -657,8 +742,11 @@ void PresentImage(VglTexture *image) {
         const double ema = g_work_ema_us.load();
         g_work_ema_us.store(static_cast<uint32_t>(ema + (static_cast<double>(std::min<uint64_t>(swap_start - start, 100000)) - ema) * 0.1));
     }
+    const int flip_target = g_gl_flip_target;
+    g_gl_flip_target = 0;
+    PushFlipTarget(flip_target);
     vglSwapBuffers(GL_FALSE);
-    NoteSwap(swap_start);
+    NoteSwap(swap_start, flip_target);
     if (g_gpuprof_left > 0) GpuProfMark("");
     DeleteDoomedTargets();
     S().bound_fbo = ~0u;
@@ -714,10 +802,11 @@ void PresentImage(VglTexture *image) {
             }
             std::fprintf(stderr, "%s\n", line);
         }
-        std::fprintf(stderr, "prof:   pacing: picture every %d ticks; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 13.5 / 12.5); to 60 %llu times, to 30 %llu, wait %d ticks; left out to empty the display queue %llu\n",
-                     g_cadence, g_shown_ema_us / 1000.0, g_work_ema_us.load() / 1000.0, g_gpu_ema_us.load() / 1000.0, g_promotions,
-                     g_demotions, g_promote_wait, g_drain_skips);
-        g_promotions = g_demotions = g_drain_skips = 0;
+        std::fprintf(stderr, "prof:   pacing: picture every %d ticks%s; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 13.5 / 12.5); to 60 %llu times, to 30 %llu, wait %d ticks; shown %d blanks after the tick, %u pictures missed their blank, %u held for it\n",
+                     g_cadence, g_allow_60 ? "" : " (30 chosen)", g_shown_ema_us / 1000.0, g_work_ema_us.load() / 1000.0,
+                     g_gpu_ema_us.load() / 1000.0, g_promotions, g_demotions, g_promote_wait, g_flip_latency.load(),
+                     g_flips_late.exchange(0), g_flips_held.exchange(0));
+        g_promotions = g_demotions = 0;
         for (auto &v : g_logic_shown_us) v = 0;
         g_shown_n = g_unshown_n = g_shown_us = g_unshown_us = g_shown_over = g_shown_max = g_why_cadence = g_why_gl = 0;
         for (auto &v : g_logic_us) v = 0;
@@ -1308,6 +1397,7 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     // No wait for the vertical blank at a swap: the game's clock paces the ticks, and a frame that
     // just misses a blank would otherwise wait a whole extra one (30 fps when 50 were possible).
     vglWaitVblankStart(GL_TRUE); // the GL thread waits for the blank, not the game
+    vglSetDisplayCallback(FlipHold);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
     glOrtho(0, kScreenWidth, kScreenHeight, 0, 0, -1); // pixels, y down; window depth = vertex z in [0, 1]
@@ -1371,6 +1461,7 @@ void RendererInit(SDL_Window *, const RendererConfig &config) {
     LoadShadowsSetting();
     LoadAspectSetting();
     LoadPerfSetting();
+    LoadFpsSetting();
 }
 
 RendererFeatures ActiveRendererFeatures() { return {0, true, true, true, true, false, false}; }
@@ -3414,9 +3505,12 @@ void BeginRecording(RecordingKind kind) {
         // Whether this tick's picture will be drawn, decided now so the game can leave out work only a
         // drawn picture needs (shadow volumes): due by the pacing, and the GL thread free.
         g_ticks_at_cadence++;
+        g_tick_vcount = sceDisplayGetVcount();
+        const bool struggling = g_flip_struggling.exchange(false);
         if (g_cadence == 1) {
-            if (g_ticks_at_cadence >= 30 && __builtin_popcountll(g_miss_hist & ((1ull << 60) - 1)) > 8) {
-                g_promote_wait = g_ticks_at_cadence < 300 ? std::min(g_promote_wait * 2, 3600) : 120;
+            if (!g_allow_60 || struggling ||
+                (g_ticks_at_cadence >= 30 && __builtin_popcountll(g_miss_hist & ((1ull << 60) - 1)) > 8)) {
+                if (g_allow_60) g_promote_wait = g_ticks_at_cadence < 300 ? std::min(g_promote_wait * 2, 3600) : 120;
                 g_cadence = 2;
                 g_ticks_at_cadence = 0;
                 g_promote_ok = 0;
@@ -3425,7 +3519,7 @@ void BeginRecording(RecordingKind kind) {
         } else {
             // Between 30 and 20 by how long a picture takes the GL thread, the swap's wait included.
             const double ticks = g_frame_ema_us.load() / 16683.0;
-            if (g_cadence == 2 && ticks > 2.30) {
+            if (g_cadence == 2 && (ticks > 2.30 || struggling)) {
                 g_cadence = 3;
                 g_cadence_low = 0;
             } else if (g_cadence == 3 && ticks < 1.85) {
@@ -3436,7 +3530,7 @@ void BeginRecording(RecordingKind kind) {
             } else {
                 g_cadence_low = 0;
             }
-            const bool fits = g_shown_ema_us < 14000.0 && g_work_ema_us.load() < 13500 && g_gpu_ema_us.load() < 12500;
+            const bool fits = g_allow_60 && g_shown_ema_us < 14000.0 && g_work_ema_us.load() < 13500 && g_gpu_ema_us.load() < 12500;
             g_promote_ok = fits ? g_promote_ok + 1 : 0;
             if (g_cadence == 2 && g_promote_ok >= g_promote_wait) {
                 g_cadence = 1;
@@ -3446,10 +3540,7 @@ void BeginRecording(RecordingKind kind) {
                 g_promotions++;
             }
         }
-        if (g_cadence != g_swap_interval) {
-            g_swap_interval = g_cadence;
-            eglSwapInterval(nullptr, g_swap_interval);
-        }
+        g_cadence_now = g_cadence;
         // The GL thread may still be on the last picture: this one queues behind it if it will be
         // done by the time this tick's recording ends, so drawing and logic overlap.
         const uint64_t now = sceKernelGetProcessTimeWide();
@@ -3468,12 +3559,6 @@ void BeginRecording(RecordingKind kind) {
         if (g_vita_tick_late && !g_skipped_last) {
             g_tick_shown = false;
             g_late_skips++;
-        }
-        // The display queue backed up at the last swap (a picture waiting on a picture): one picture
-        // left out empties it, so pictures reach the screen as soon as they are done.
-        if (g_tick_shown && g_swap_blocked.exchange(false)) {
-            g_tick_shown = false;
-            g_drain_skips++;
         }
         g_miss_hist = (g_miss_hist << 1) | (g_tick_shown ? 0u : 1u);
         g_rec_begin_us = now;
@@ -3573,9 +3658,11 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
         std::shared_ptr<Commands> commands = found->second;
         g_canonical_inflight++;
         const float dyn = t_dyn;
-        GlEnqueue([commands, dyn] {
+        const int   flip_target = g_tick_vcount != 0 ? g_tick_vcount + g_flip_latency.load() : 0;
+        GlEnqueue([commands, dyn, flip_target] {
             struct Done { ~Done() { g_canonical_inflight--; } } done;
             t_dyn = dyn;
+            g_gl_flip_target = flip_target;
             const uint64_t canonical_start = sceKernelGetProcessTimeWide();
             g_frame_start_us.store(canonical_start);
             {
@@ -3628,19 +3715,15 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
                 std::fprintf(stderr, "gfx: picture now %s (tick %d)\n", g_wide ? "wide" : "4:3", g_canonical_renders);
             }
             aspect_was_down = aspect_down;
-            static bool prof_was_down = false;
-            const unsigned prof_combo = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_DOWN;
-            const bool prof_down = (pad.buttons & prof_combo) == prof_combo;
-            if (prof_down && !prof_was_down && g_gpuprof_left <= 0) {
-                g_gpuprof_left = 300;
-                g_gpuprof_pictures = 0;
-                std::fprintf(stderr, "gpuprof: start (tick %d, picture %s, shadows %s)\n", g_canonical_renders,
-                             g_wide ? "wide" : "4:3", g_shadows_on ? "on" : "off");
-            } else if (g_gpuprof_left > 0) {
-                g_gpuprof_pictures++;
-                if (--g_gpuprof_left == 0) GpuProfReport();
+            static bool fps_was_down = false;
+            const unsigned fps_combo = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_DOWN;
+            const bool fps_down = (pad.buttons & fps_combo) == fps_combo;
+            if (fps_down && !fps_was_down) {
+                g_allow_60 = !g_allow_60;
+                SaveFpsSetting();
+                std::fprintf(stderr, "gfx: frame rate now %s (tick %d)\n", g_allow_60 ? "60 where possible" : "30", g_canonical_renders);
             }
-            prof_was_down = prof_down;
+            fps_was_down = fps_down;
             // Experiments: L + R + Up cycles; every 2 s the pictures a second under the one running.
             static bool exp_was_down = false;
             static unsigned long long exp_window = 0;
