@@ -278,7 +278,15 @@ static const char *const kExpNames[4] = {"normal", "side work first", "no copies
 static unsigned long long g_hoisted = 0;
 static unsigned long long g_logic_us[12] = {};
 static const char *const kLogicNames[12] = {"loop", "move", "edit mode|dungeon draw", "camera|player draw", "area clip|snd driver", "main draw|dungeon map", "mouse|monsters", "after draw|dungeon sound", "recording", "snd se seq", "dungeon shadows", "character shadows"};
-extern "C" void VitaLogicProf(int slot, unsigned long long us) { if (slot >= 0 && slot < 12) g_logic_us[slot] += us; }
+// The same for the ticks whose picture is drawn only, and why the others were not shown.
+static unsigned long long g_logic_shown_us[12] = {};
+static unsigned long long g_shown_n = 0, g_unshown_n = 0, g_shown_us = 0, g_unshown_us = 0, g_shown_over = 0, g_shown_max = 0;
+static unsigned long long g_why_cadence = 0, g_why_gl = 0;
+extern "C" void VitaLogicProf(int slot, unsigned long long us) {
+    if (slot < 0 || slot >= 12) return;
+    g_logic_us[slot] += us;
+    if (g_tick_shown) g_logic_shown_us[slot] += us;
+}
 static inline void UseFfp() { if (g_cur_program != 0) { glUseProgram(0); g_cur_program = 0; } }
 static inline uint64_t ProfNow() { return sceKernelGetProcessTimeWide(); }
 static unsigned long long g_kind_us[6] = {}, g_kind_n[6] = {}, g_upload_bytes = 0, g_upload_n = 0, g_new_vbo_n = 0;
@@ -641,6 +649,21 @@ void PresentImage(VglTexture *image) {
             for (int i = 0; i < 12; i++) len += std::snprintf(line + len, sizeof line - len, " %s %.2f%s", kLogicNames[i], g_logic_us[i] / 1000.0 / S().prof_ticks, i < 11 ? "," : "");
             std::fprintf(stderr, "%s\n", line);
         }
+        if (g_shown_n + g_unshown_n) {
+            char line[900];
+            int  len = std::snprintf(line, sizeof line,
+                                     "prof:   ticks shown %llu (%.2f ms each, longest %.1f, %.0f%% over 16.7 ms), not shown %llu (%.2f ms each; by pacing %llu, GL thread busy %llu, catching up %llu); shown ticks (ms):",
+                                     g_shown_n, g_shown_n ? g_shown_us / 1000.0 / g_shown_n : 0.0, g_shown_max / 1000.0,
+                                     g_shown_n ? 100.0 * g_shown_over / g_shown_n : 0.0, g_unshown_n,
+                                     g_unshown_n ? g_unshown_us / 1000.0 / g_unshown_n : 0.0, g_why_cadence, g_why_gl, g_late_skips);
+            for (int i = 0; i < 12 && g_shown_n; i++) {
+                if (g_logic_shown_us[i] == 0) continue;
+                len += std::snprintf(line + len, sizeof line - len, " %s %.2f,", kLogicNames[i], g_logic_shown_us[i] / 1000.0 / g_shown_n);
+            }
+            std::fprintf(stderr, "%s\n", line);
+        }
+        for (auto &v : g_logic_shown_us) v = 0;
+        g_shown_n = g_unshown_n = g_shown_us = g_unshown_us = g_shown_over = g_shown_max = g_why_cadence = g_why_gl = 0;
         for (auto &v : g_logic_us) v = 0;
         for (auto &v : g_sub_us) v = 0;
         g_d2_verts = 0;
@@ -3362,6 +3385,8 @@ void BeginRecording(RecordingKind kind) {
             gl_free = started != 0 && started + g_frame_ema_us.load() <= now + static_cast<uint64_t>(g_rec_ema_us) + 2000;
         }
         g_tick_shown = g_ticks_since_render + 1 >= g_cadence && gl_free;
+        if (g_ticks_since_render + 1 < g_cadence) g_why_cadence++;
+        else if (!gl_free) g_why_gl++;
         // Behind the game's schedule (the last tick ended late): leave this tick's picture out, and
         // with it the work only a drawn picture needs (shadow volumes), so the logic catches up
         // instead of the game running in slow motion. Never two in a row.
@@ -3396,7 +3421,19 @@ DisplayListRef EndRecording() {
     S().recording = false;
     if (g_rec_begin_us != 0) {
         const double took = static_cast<double>(sceKernelGetProcessTimeWide() - g_rec_begin_us);
-        if (took < 100000) g_rec_ema_us += (took - g_rec_ema_us) * 0.05;
+        if (took < 100000) {
+            g_rec_ema_us += (took - g_rec_ema_us) * 0.05;
+            const auto us = static_cast<unsigned long long>(took);
+            if (g_tick_shown) {
+                g_shown_n++;
+                g_shown_us += us;
+                g_shown_max = std::max(g_shown_max, us);
+                if (us > 16667) g_shown_over++;
+            } else {
+                g_unshown_n++;
+                g_unshown_us += us;
+            }
+        }
         g_rec_begin_us = 0;
     }
     if (S().prof_record_start != 0) {

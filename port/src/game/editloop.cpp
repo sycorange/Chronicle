@@ -362,7 +362,17 @@ struct GameDrawSpan {
     std::uint32_t count = 0;
 };
 
-std::array<GameDrawSpan, static_cast<std::size_t>(GameDrawPhase::Count)> game_draw_spans;
+using GameDrawSpans = std::array<GameDrawSpan, static_cast<std::size_t>(GameDrawPhase::Count)>;
+// On the Vita a second set holds the ticks whose picture is not drawn, which skip most of the drawing.
+GameDrawSpans game_draw_spans;
+GameDrawSpans game_draw_spans_skipped;
+GameDrawSpans &GameDrawSpansNow() {
+#ifdef __vita__
+    return gfx::VitaTickDrawn() ? game_draw_spans : game_draw_spans_skipped;
+#else
+    return game_draw_spans;
+#endif
+}
 std::uint64_t                                                            far_villager_marks = 0;
 
 /**
@@ -392,7 +402,8 @@ public:
             return;
         }
         Finish(GameDrawPhase::Main, start_);
-        const std::uint32_t calls = game_draw_spans[static_cast<std::size_t>(GameDrawPhase::Main)].count;
+        const std::uint32_t calls = game_draw_spans[static_cast<std::size_t>(GameDrawPhase::Main)].count +
+                                    game_draw_spans_skipped[static_cast<std::size_t>(GameDrawPhase::Main)].count;
 #ifdef __vita__
         if (calls < 600) {
 #else
@@ -427,19 +438,22 @@ public:
             "effects",
             "final_2d",
         };
-        for (std::size_t first = 0; first < game_draw_spans.size(); first += 4) {
-            std::string report = std::format("cpu gamephases {} calls mean/max ms:", calls);
-            if (first == 0) {
-                report += std::format(" far_marks={}", far_villager_marks);
+        for (const GameDrawSpans *spans : {&game_draw_spans, &game_draw_spans_skipped}) {
+            if ((*spans)[static_cast<std::size_t>(GameDrawPhase::Main)].count == 0) {
+                continue;
             }
-            for (std::size_t phase = first; phase < std::min(first + 4, game_draw_spans.size()); ++phase) {
-                const GameDrawSpan &span = game_draw_spans[phase];
-                const double        mean = span.count == 0 ? 0.0 : span.total / static_cast<double>(span.count);
-                report += std::format(" {}[{}]={:.3f}/{:.3f}", names[phase], span.count, mean, span.maximum);
+            std::string report = std::format("cpu gamephases {} mean ms (longest):", spans == &game_draw_spans ? "drawn ticks" : "skipped ticks");
+            for (std::size_t phase = 0; phase < spans->size(); ++phase) {
+                const GameDrawSpan &span = (*spans)[phase];
+                if (span.count == 0) {
+                    continue;
+                }
+                report += std::format(" {}[{}]={:.2f}({:.1f})", names[phase], span.count, span.total / static_cast<double>(span.count), span.maximum);
             }
             std::fprintf(stderr, "%s\n", report.c_str());
         }
         game_draw_spans = {};
+        game_draw_spans_skipped = {};
         far_villager_marks = 0;
     }
 
@@ -456,7 +470,7 @@ public:
             return;
         }
         const double  elapsed = std::chrono::duration<double, std::milli>(GameDrawClock::now() - start).count();
-        GameDrawSpan &span = game_draw_spans[static_cast<std::size_t>(phase)];
+        GameDrawSpan &span = GameDrawSpansNow()[static_cast<std::size_t>(phase)];
         span.total += elapsed;
         span.maximum = std::max(span.maximum, elapsed);
         ++span.count;
