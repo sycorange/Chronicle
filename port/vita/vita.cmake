@@ -51,7 +51,7 @@ endfunction()
 # darkcloud.vpk: the executable as a signed SELF with its title for the LiveArea.
 function(dc_vita_vpk target)
     # vitaGL and what it needs: the shader compiler glue (vitaShaRK, SceShaccCgExt), NEON maths, taiHEN.
-    # DC_VITA_VITAGL: a vitaGL built from source (with LOG_ERRORS, its messages going to log.txt).
+    # DC_VITA_VITAGL: a vitaGL built from source (README.md says which); the packaged one lacks calls the renderer needs.
     set(DC_VITA_VITAGL "" CACHE FILEPATH "A vitaGL library to link instead of VitaSDK's")
     if(DC_VITA_VITAGL)
         target_link_libraries(${target} PRIVATE ${DC_VITA_VITAGL} vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub)
