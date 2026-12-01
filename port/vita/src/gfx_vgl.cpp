@@ -65,7 +65,7 @@ static const float kVolumeOffsets[] = {0.0f, 0.0f, 0.0f, 0.0f};
 // two-sided stencil ops, 2 the same with the sides swapped.
 static int g_volume_mode = 0; // GL culling, as the game asks
 // Shadows on or off: L + R + Left switches, and the choice is kept in ux0:data/chronicle/shadows.txt.
-static std::atomic<bool> g_shadows_on{true};
+static std::atomic<bool> g_shadows_on{false}; // off until asked for: they cost the most of anything
 static const char *const kShadowsFile = "ux0:data/chronicle/shadows.txt";
 static void LoadShadowsSetting() {
     if (std::FILE *file = std::fopen(kShadowsFile, "r")) {
@@ -482,6 +482,9 @@ struct VglTexture {
     bool                  keeps_depth = false; // depth stored across scenes (only targets drawn with depth)
     bool                  loads_depth = false; // and loaded again: from the first scene after it was stored
     bool                  wide = false; // an image of the frame: the logical frame centred in a wider picture
+    // The dynamic scale its picture was last drawn at. It is read back at that scale: a picture kept
+    // over many frames (a menu's copy of the frame) stays whole when the scale has moved on since.
+    float                 content_dyn = 1.0f;
 };
 
 struct VglState {
@@ -588,6 +591,14 @@ Place PlaceOf(const TextureInfo &info, bool wide) {
     return {sy, sy, std::floor((RegionW(info, true) - info.width * sy) * 0.5f)};
 }
 Place PlaceOf(const VglTexture &texture) { return PlaceOf(texture.info, texture.wide); }
+// While in scope, places are worked out at the scale the image's picture was drawn with.
+struct SourceScale {
+    float saved;
+    explicit SourceScale(const VglTexture &texture) : saved(t_dyn) {
+        if (texture.wide) t_dyn = texture.content_dyn;
+    }
+    ~SourceScale() { t_dyn = saved; }
+};
 
 TextureHandle AddTexture(const TextureInfo &info) {
     TextureHandle handle = S().next_texture++;
@@ -1148,6 +1159,7 @@ bool BindTarget(VglTexture *texture) {
     if (texture == nullptr || texture->fbo == 0) {
         return false;
     }
+    texture->content_dyn = t_dyn; // what is drawn into it from here is at this scale
     const Place place = PlaceOf(*texture);
     S().target_sx = place.sx;
     S().target_sy = place.sy;
@@ -1244,7 +1256,8 @@ void DrawImageToScreen(VglTexture *image) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     S().target_sx = S().target_sy = 1.0f;
-    const float h = static_cast<float>(kScreenHeight);
+    const float       h = static_cast<float>(kScreenHeight);
+    const SourceScale as_drawn(*image);
     if (image->wide && g_wide) {
         const float part = image->wide ? t_dyn : 1.0f;
         DrawTexturedQuad(0, 0, static_cast<float>(kScreenWidth), h, 0, 0, part, part, 1, 1);
@@ -1311,7 +1324,8 @@ bool BindTexture(const TextureBinding &binding, float &u_scale, float &v_scale) 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, binding.wrap_u == Wrap::Repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, binding.wrap_v == Wrap::Repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
     if (texture.wide) {
-        const Place place = PlaceOf(texture);
+        const SourceScale as_drawn(texture);
+        const Place       place = PlaceOf(texture);
         u_scale = place.sx / std::max(1u, texture.info.pixel_width);
         v_scale = place.sy / std::max(1u, texture.info.pixel_height);
         g_u_offset = place.ox / std::max(1u, texture.info.pixel_width);
@@ -1711,10 +1725,28 @@ TextureHandle CreateRenderTarget(uint32_t logical_width, uint32_t logical_height
     return handle;
 }
 
+void DestroyTexture(TextureHandle texture);
 TextureHandle NamedRenderTarget(std::string_view name, uint32_t logical_width, uint32_t logical_height,
                                 bool has_alpha, bool share_main_depth, bool frame_target) {
     if (auto found = S().named.find(name); found != S().named.end()) {
-        return found->second;
+        // The same name asked for with another size or shape is a new target, as in Kazarov's renderer:
+        // the plain depth of field's half-size "dof far" otherwise served the heat haze, which draws
+        // and samples it as a full frame (streaks across the far scenery).
+        const TextureHandle existing = found->second;
+        const auto          known = g_game_info.find(existing);
+        if (known == g_game_info.end()) {
+            return existing;
+        }
+        const TextureInfo &info = known->second;
+        const bool         same_size = share_main_depth || (info.width == logical_width && info.height == logical_height);
+        const bool         same_shape = info.shares_main_depth == share_main_depth &&
+                                        (share_main_depth || info.frame_target == frame_target);
+        if (same_size && same_shape && info.has_alpha == has_alpha) {
+            return existing;
+        }
+        std::fprintf(stderr, "gfx: target \"%.*s\" made again: %ux%u was %ux%u\n", static_cast<int>(name.size()), name.data(),
+                     logical_width, logical_height, info.width, info.height);
+        DestroyTexture(existing);
     }
     TextureHandle handle = CreateRenderTarget(logical_width, logical_height, has_alpha, share_main_depth, frame_target);
     S().named.emplace(std::string(name), handle);
@@ -3034,7 +3066,14 @@ bool ExecBlit(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     // In pixels: logical rects through each image's place; a copy that covers both images' frames
     // runs edge to edge when both show past their frames, so the sides come along.
-    const Place pf = PlaceOf(*from), pt = PlaceOf(*to);
+    Place pf;
+    float from_region;
+    {
+        const SourceScale as_drawn(*from);
+        pf = PlaceOf(*from);
+        from_region = RegionW(from->info, true);
+    }
+    const Place pt = PlaceOf(*to);
     const float fw = static_cast<float>(std::max(1u, from->info.pixel_width)), fh = static_cast<float>(std::max(1u, from->info.pixel_height));
     float sx0 = src_rect.x * pf.sx + pf.ox, sx1 = (src_rect.x + src_rect.w) * pf.sx + pf.ox;
     float dx0 = dst_rect.x * pt.sx + pt.ox, dx1 = (dst_rect.x + dst_rect.w) * pt.sx + pt.ox;
@@ -3046,7 +3085,7 @@ bool ExecBlit(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect
     if (from->wide && to->wide && covers(src_rect.x, src_rect.w, from->info.width) &&
         covers(dst_rect.x, dst_rect.w, to->info.width)) {
         (src_rect.w < 0 ? sx1 : sx0) = 0.0f;
-        (src_rect.w < 0 ? sx0 : sx1) = RegionW(from->info, true);
+        (src_rect.w < 0 ? sx0 : sx1) = from_region;
         (dst_rect.w < 0 ? dx1 : dx0) = 0.0f;
         (dst_rect.w < 0 ? dx0 : dx1) = RegionW(to->info, true);
     }
