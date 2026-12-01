@@ -565,7 +565,9 @@ void MGEndFrame() {
     g_vita_step_vcount++;
     {
         const int behind = sceDisplayGetVcount() - g_vita_step_vcount;
-        if (behind > 6 || behind < -6) { // a load or a stall: don't race to catch up
+        // More than two ticks behind (a load, a stall, or a view the Vita can't keep up with): the
+        // lost time is let go. Making it all up afterwards ran the game visibly fast for a moment.
+        if (behind > 2 || behind < -6) {
             g_vita_step_vcount = sceDisplayGetVcount();
             g_vita_next_step = std::chrono::steady_clock::now();
         }

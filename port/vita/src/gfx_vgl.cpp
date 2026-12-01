@@ -151,6 +151,8 @@ static std::atomic<uint32_t>             g_frame_render_us{0};
 static int                               g_ticks_since_render = 0;
 static int                               g_cadence = 1;
 static bool                              g_tick_shown = true; // decided when the tick's recording begins
+// A tick whose picture is not drawn has its recording thrown away: its draws are not recorded at all.
+static bool                              g_drop_recording = false;
 // How long a game tick's recording takes (logic and drawing calls), smoothed: a tick may be shown
 // while the GL thread is still on the last picture if that will be done by the time this one is.
 static uint64_t                          g_rec_begin_us = 0;
@@ -805,7 +807,7 @@ void PresentImage(VglTexture *image) {
             }
             std::fprintf(stderr, "%s\n", line);
         }
-        std::fprintf(stderr, "prof:   pacing: picture every %d ticks%s; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 13.5 / 12.5); to 60 %llu times, to 30 %llu, wait %d ticks; shown %d blanks after the tick, %u pictures missed their blank, %u held for it; GPU by waiting %.1f ms\n",
+        std::fprintf(stderr, "prof:   pacing: picture every %d ticks%s; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 14.0 / 13.5); to 60 %llu times, to 30 %llu, wait %d ticks; shown %d blanks after the tick, %u pictures missed their blank, %u held for it; GPU by waiting %.1f ms\n",
                      g_cadence, g_allow_60 ? "" : " (30 chosen)", g_shown_ema_us / 1000.0, g_work_ema_us.load() / 1000.0,
                      g_gpu_ema_us.load() / 1000.0, g_promotions, g_demotions, g_promote_wait, g_flip_latency.load(),
                      g_flips_late.exchange(0), g_flips_held.exchange(0), g_gpu_wait_ema_us.load() / 1000.0);
@@ -3315,6 +3317,7 @@ void Draw2D(Primitive primitive, std::span<const Vertex2D> vertices, const Textu
             const DrawState &state, const Presentation2D *) {
     TraceFirst("Draw2D", g_trace_draw2d, DrawingToScreen() ? "(main)" : "(render target)");
     if (g_recording) {
+        if (g_drop_recording) return;
         const uint64_t rec_t0 = ProfNow();
         struct Done { uint64_t t; ~Done() { g_logic_us[8] += ProfNow() - t; } } done{rec_t0};
         Command &c = g_recording->emplace_back(Command{Command::Kind::Draw});
@@ -3338,6 +3341,7 @@ void Clear(bool clear_color, const uint8_t color[4], bool clear_depth, float dep
            const LogicalRect *) {
     TraceFirst("Clear", g_trace_clear);
     if (g_recording) {
+        if (g_drop_recording) return;
         Command &c = g_recording->emplace_back(Command{Command::Kind::Clear});
         c.target = g_api_target;
         c.clear_color = clear_color && color != nullptr;
@@ -3356,6 +3360,7 @@ void Clear(bool clear_color, const uint8_t color[4], bool clear_depth, float dep
 
 void ClearStencil(uint8_t value, const LogicalRect *rect) {
     if (g_recording) {
+        if (g_drop_recording) return;
         Command &c = g_recording->emplace_back(Command{Command::Kind::Clear});
         c.target = g_api_target;
         c.clear_stencil = true;
@@ -3372,6 +3377,7 @@ void ClearStencil(uint8_t value, const LogicalRect *rect) {
 
 bool BlitTexture(TextureHandle src, Rect src_rect, TextureHandle dst, Rect dst_rect, Filter filter) {
     if (g_recording) {
+        if (g_drop_recording) return true;
         Command &c = g_recording->emplace_back(Command{Command::Kind::Blit});
         c.target = g_api_target;
         c.src = src;
@@ -3393,6 +3399,7 @@ bool CopyTexture(TextureHandle src, Rect src_rect, TextureHandle dst, int32_t ds
 
 bool RecordMeshUpdate(MeshHandle mesh, uint32_t first, std::span<const Vertex3D> vertices) {
     if (!g_recording) return false;
+    if (g_drop_recording) return true;
     const uint64_t rec_t0 = ProfNow();
     struct Done { uint64_t t; ~Done() { g_logic_us[8] += ProfNow() - t; } } done{rec_t0};
     Command &c = g_recording->emplace_back(Command{Command::Kind::MeshUpdate});
@@ -3415,6 +3422,7 @@ void RecordOrRunMesh(MeshHandle mesh, uint32_t first, uint32_t count, std::span<
                       binding, state);
         return;
     }
+    if (g_drop_recording) return;
     const uint64_t rec_t0 = ProfNow();
     struct Done { uint64_t t; ~Done() { g_logic_us[8] += ProfNow() - t; } } done{rec_t0};
     Command &c = g_recording->emplace_back(Command{Command::Kind::Mesh});
@@ -3453,6 +3461,7 @@ void DrawMeshImmediateProg0(std::span<const Vertex3D> vertices, std::span<const 
 
 bool SnapshotFrame(TextureHandle dst) {
     if (g_recording) {
+        if (g_drop_recording) return true;
         Command &c = g_recording->emplace_back(Command{Command::Kind::Snapshot});
         c.target = g_api_target;
         c.dst = dst;
@@ -3533,7 +3542,7 @@ void BeginRecording(RecordingKind kind) {
             } else {
                 g_cadence_low = 0;
             }
-            const bool fits = g_allow_60 && g_shown_ema_us < 14000.0 && g_work_ema_us.load() < 13500 && g_gpu_ema_us.load() < 12500;
+            const bool fits = g_allow_60 && g_shown_ema_us < 14000.0 && g_work_ema_us.load() < 14000 && g_gpu_ema_us.load() < 13500;
             g_promote_ok = fits ? g_promote_ok + 1 : 0;
             if (g_cadence == 2 && g_promote_ok >= g_promote_wait) {
                 g_cadence = 1;
@@ -3583,6 +3592,7 @@ void BeginRecording(RecordingKind kind) {
             g_shadow_hold = 180;
         }
     }
+    g_drop_recording = kind == RecordingKind::Game && g_worker_on && !g_tick_shown;
     g_recording = std::make_shared<Commands>();
 }
 
