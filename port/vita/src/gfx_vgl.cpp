@@ -213,6 +213,9 @@ static void SaveFpsSetting() {
 // it shows a picture; it waits there for the blank before the picture's. The latency follows how
 // early the GPU finishes: up when pictures miss their blank, down when all have a blank to spare.
 static std::atomic<int>                  g_flip_latency{2};
+// One picture in 64 waits for the GPU as soon as its drawing is issued (glFinish): how long the GPU
+// still needs for a picture, whatever the display queue is doing.
+static std::atomic<uint32_t>             g_gpu_wait_ema_us{0};
 static std::atomic<int>                  g_cadence_now{1};
 static std::atomic<bool>                 g_flip_struggling{false}; // pictures miss their blank at the longest latency
 static std::atomic<int>                  g_flip_ring[8];
@@ -267,9 +270,9 @@ static void NoteFlipMargin(int64_t margin_us) {
     least = std::min(least, margin_us);
     window++;
     if (__builtin_popcount(late_hist & 0x3FFFFFFFu) >= 3) {
-        const int cap = g_cadence_now.load() == 1 ? 3 : 4;
-        if (g_flip_latency.load() < cap) g_flip_latency++;
-        else g_flip_struggling = true;
+        const bool sixty = g_cadence_now.load() == 1;
+        if (g_flip_latency.load() < (sixty ? 3 : 5)) g_flip_latency++;
+        else if (sixty) g_flip_struggling = true;
         late_hist = 0;
         window = 0;
         least = INT64_MAX;
@@ -802,10 +805,10 @@ void PresentImage(VglTexture *image) {
             }
             std::fprintf(stderr, "%s\n", line);
         }
-        std::fprintf(stderr, "prof:   pacing: picture every %d ticks%s; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 13.5 / 12.5); to 60 %llu times, to 30 %llu, wait %d ticks; shown %d blanks after the tick, %u pictures missed their blank, %u held for it\n",
+        std::fprintf(stderr, "prof:   pacing: picture every %d ticks%s; shown tick %.1f ms, GL work %.1f ms, GPU %.1f ms (60 needs under 14.0 / 13.5 / 12.5); to 60 %llu times, to 30 %llu, wait %d ticks; shown %d blanks after the tick, %u pictures missed their blank, %u held for it; GPU by waiting %.1f ms\n",
                      g_cadence, g_allow_60 ? "" : " (30 chosen)", g_shown_ema_us / 1000.0, g_work_ema_us.load() / 1000.0,
                      g_gpu_ema_us.load() / 1000.0, g_promotions, g_demotions, g_promote_wait, g_flip_latency.load(),
-                     g_flips_late.exchange(0), g_flips_held.exchange(0));
+                     g_flips_late.exchange(0), g_flips_held.exchange(0), g_gpu_wait_ema_us.load() / 1000.0);
         g_promotions = g_demotions = 0;
         for (auto &v : g_logic_shown_us) v = 0;
         g_shown_n = g_unshown_n = g_shown_us = g_unshown_us = g_shown_over = g_shown_max = g_why_cadence = g_why_gl = 0;
@@ -3519,7 +3522,7 @@ void BeginRecording(RecordingKind kind) {
         } else {
             // Between 30 and 20 by how long a picture takes the GL thread, the swap's wait included.
             const double ticks = g_frame_ema_us.load() / 16683.0;
-            if (g_cadence == 2 && (ticks > 2.30 || struggling)) {
+            if (g_cadence == 2 && ticks > 2.30) {
                 g_cadence = 3;
                 g_cadence_low = 0;
             } else if (g_cadence == 3 && ticks < 1.85) {
@@ -3672,6 +3675,13 @@ bool RenderList(const DisplayList &list, float, const RenderOptions &options) {
             Run(*commands, false);
             GlLock lock(g_gl_mutex);
             g_frame_render_us.store(static_cast<uint32_t>(sceKernelGetProcessTimeWide() - canonical_start));
+            if ((g_canonical_renders & 63) == 63) {
+                const uint64_t wait_start = sceKernelGetProcessTimeWide();
+                glFinish();
+                const double waited = static_cast<double>(sceKernelGetProcessTimeWide() - wait_start);
+                const double ema = g_gpu_wait_ema_us.load();
+                g_gpu_wait_ema_us.store(static_cast<uint32_t>(ema == 0 ? waited : ema + (waited - ema) * 0.3));
+            }
             S().prof_canonical_us += sceKernelGetProcessTimeWide() - canonical_start;
             ++g_canonical_renders;
             // Pictures of the tick image for checking on hardware: L + R + Select saves shot_1, shot_2, ...;
