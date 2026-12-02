@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dark Cloud save converter</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: friendly, plain, one job.
+   IDEA: a PS2 memory card slot: drop the card in, the saves come out.
+   PICTURE: the drop zone drawn as a memory card, then the list of saves found.
+   COLOUR and TYPE: PS2 blue field, white card, one gold accent; Rubik.
+   LAYOUT: one calm column, steps under the tool. */
+:root{color-scheme:light dark;--bg:light-dark(#1f3b8f,#0c1733);--panel:light-dark(#ffffff,#16203d);--ink:light-dark(#141a2e,#eef1fa);--soft:light-dark(#5a6278,#a9b2cc);--line:light-dark(#d9deea,#2b3760);--gold:#f2b632;--ok:light-dark(#1d7a46,#6fd79c);--bad:light-dark(#b3261e,#ff8a80)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Rubik,system-ui,sans-serif;overflow-x:clip}
+.wrap{max-width:720px;margin:0 auto;padding:clamp(24px,5vw,56px) max(4vw,16px)}
+h1{color:#fff;font-size:clamp(30px,5vw,44px);line-height:1.05;margin:0 0 8px;text-wrap:balance}
+.lede{color:#dfe5f7;margin:0 0 24px;max-width:60ch}
+.panel{background:var(--panel);border-radius:18px;padding:clamp(18px,3vw,28px);box-shadow:0 12px 32px rgb(0 0 0/.25)}
+.card{position:relative;display:grid;place-items:center;text-align:center;gap:6px;min-height:220px;border:2px dashed var(--line);border-radius:14px;padding:24px;cursor:pointer;transition:border-color .2s,background .2s}
+.card:hover,.card.over{border-color:var(--gold);background:color-mix(in srgb,var(--gold) 8%,transparent)}
+.card svg{width:96px;height:auto}
+.card strong{font-size:19px}
+.card span{color:var(--soft);font-size:15px}
+input[type=file]{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;height:100%}
+input[type=file]:focus-visible+.focus{outline:3px solid var(--gold)}
+.result{margin-top:20px}
+.saves{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.saves li{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px solid var(--line);border-radius:10px}
+.saves b{font-weight:600}
+.tag{font-size:14px;white-space:nowrap}
+.tag.ok{color:var(--ok)}.tag.bad{color:var(--bad)}
+.msg{margin:14px 0 0;color:var(--soft)}
+.msg.bad{color:var(--bad)}
+button{font:600 17px Rubik,system-ui,sans-serif;min-height:48px;padding:0 22px;border:0;border-radius:12px;background:var(--gold);color:#1b1400;cursor:pointer;margin-top:16px}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+button[disabled]{opacity:.5;cursor:default}
+h2{font-size:22px;margin:32px 0 10px;color:#fff}
+.steps{color:#e8ecf8;padding-left:1.2em;margin:0}
+.steps li{margin:6px 0}
+code{background:rgb(255 255 255/.14);padding:1px 6px;border-radius:6px;overflow-wrap:anywhere;font-size:15px}
+.fine{color:#c3cbe6;font-size:14px;margin-top:24px}
+@media (prefers-reduced-motion:reduce){.card{transition:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Dark Cloud save converter</h1>
+  <p class="lede">Turns a PS2 save exported as a <b>.psu</b> file into the save files the Dark Cloud PS Vita port reads. It runs entirely in your browser: nothing is uploaded.</p>
+
+  <div class="panel">
+    <label class="card" id="drop">
+      <svg viewBox="0 0 96 112" aria-hidden="true">
+        <rect x="6" y="4" width="84" height="104" rx="8" fill="#2a2f3a"/>
+        <rect x="14" y="12" width="68" height="44" rx="4" fill="#3c4352"/>
+        <text x="48" y="40" text-anchor="middle" font-family="Rubik,sans-serif" font-size="13" font-weight="700" fill="#f2b632">8 MB</text>
+        <rect x="14" y="88" width="68" height="12" rx="2" fill="#c9a227"/>
+        <g fill="#2a2f3a"><rect x="20" y="88" width="3" height="12"/><rect x="30" y="88" width="3" height="12"/><rect x="40" y="88" width="3" height="12"/><rect x="50" y="88" width="3" height="12"/><rect x="60" y="88" width="3" height="12"/><rect x="70" y="88" width="3" height="12"/></g>
+      </svg>
+      <strong>Choose or drop your .psu file</strong>
+      <span>For example the file uLaunchELF or a save site gave you</span>
+      <input type="file" id="file" accept=".psu,.PSU">
+      <span class="focus"></span>
+    </label>
+    <div class="result" id="result" hidden>
+      <ul class="saves" id="saves"></ul>
+      <button id="save" disabled>Download chronicle-saves.zip</button>
+      <p class="msg" id="msg"></p>
+    </div>
+  </div>
+
+  <h2>Then, on the Vita</h2>
+  <ol class="steps">
+    <li>Unzip <code>chronicle-saves.zip</code>. It holds a <code>saves</code> folder with one numbered folder per save, each with a <code>save.dat</code> in it.</li>
+    <li>Copy that <code>saves</code> folder into <code>ux0:data/chronicle/save/</code> on the Vita (VitaShell's USB or FTP mode works). If a numbered folder is already there, it holds a save of yours: rename the new one to a free number instead.</li>
+    <li>Start the game and choose Load. Your saves are listed by number.</li>
+  </ol>
+  <p class="fine">Part of the <a href="https://github.com/sycorange/Chronicle/releases" style="color:#fff">Dark Cloud PS Vita port</a>. Saves must come from the USA version (SCUS-97111). A .psu holds a PS2 save folder; the game's saves are its files named <code>darkcloud0</code>, <code>darkcloud1</code> and so on, and <code>darkcloudN</code> becomes save number N + 1. Other export formats (.max, .cbs, .xps) are not read here.</p>
+</div>
+
+<script>
+{
+const SAVE_MIN = 0x136A7; // a Dark Cloud save image, in bytes
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+let zipBytes = null;
+
+// A .psu: a 512-byte header per entry (the folder, ".", "..", then each file), each file's data
+// after its header, padded to a multiple of 1024 bytes.
+function readPsu(buf) {
+  const v = new DataView(buf), u8 = new Uint8Array(buf), files = [];
+  let pos = 0, folder = "";
+  while (pos + 512 <= buf.byteLength) {
+    const mode = v.getUint16(pos, true), size = v.getUint32(pos + 4, true);
+    let end = pos + 0x40; while (end < pos + 0x40 + 448 && u8[end]) end++;
+    const name = new TextDecoder("latin1").decode(u8.subarray(pos + 0x40, end));
+    pos += 512;
+    if (mode & 0x20) { if (!folder && name !== "." && name !== "..") folder = name; continue; } // a folder: no data
+    if (!(mode & 0x10)) throw new Error("this does not look like a .psu file");
+    if (pos + size > buf.byteLength) throw new Error("the file is cut short: " + name);
+    files.push({ name, data: u8.slice(pos, pos + size) });
+    pos += Math.ceil(size / 1024) * 1024;
+  }
+  return { folder, files };
+}
+
+// A zip with no compression: enough for a few save files.
+const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(d) { let c = 0xFFFFFFFF; for (let i = 0; i < d.length; i++) c = CRC[(c ^ d[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function makeZip(entries) {
+  const parts = [], central = []; let offset = 0;
+  for (const e of entries) {
+    const name = new TextEncoder().encode(e.name), crc = crc32(e.data), n = e.data.length;
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true); local.setUint16(4, 20, true); local.setUint32(14, crc, true);
+    local.setUint32(18, n, true); local.setUint32(22, n, true); local.setUint16(26, name.length, true);
+    parts.push(new Uint8Array(local.buffer), name, e.data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint32(16, crc, true);
+    c.setUint32(20, n, true); c.setUint32(24, n, true); c.setUint16(28, name.length, true); c.setUint32(42, offset, true);
+    central.push(new Uint8Array(c.buffer), name);
+    offset += 30 + name.length + n;
+  }
+  const size = central.reduce((s, p) => s + p.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);
+  end.setUint32(12, size, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, new Uint8Array(end.buffer)], { type: "application/zip" });
+}
+
+function refresh() { $("save").disabled = !zipBytes; }
+
+async function take(file) {
+  zipBytes = null; $("saves").innerHTML = ""; $("msg").textContent = ""; $("msg").className = "msg"; $("result").hidden = false;
+  try {
+    const psu = readPsu(await file.arrayBuffer());
+    const found = psu.files.map(f => ({ ...f, m: /^darkcloud(\d+)$/.exec(f.name) })).filter(f => f.m);
+    if (!found.length) throw new Error("no Dark Cloud saves (darkcloud0, darkcloud1, ...) in this file" + (psu.folder ? " (its folder is " + psu.folder + ")" : ""));
+    const good = [];
+    $("saves").innerHTML = found.map(f => {
+      const n = +f.m[1] + 1, ok = f.data.length >= SAVE_MIN;
+      if (ok) good.push({ name: "saves/" + n + "/save.dat", data: f.data });
+      return "<li><span><b>" + esc(f.name) + "</b> → save " + n + "</span><span class='tag " + (ok ? "ok'>ready" : "bad'>too short, skipped") + "</span></li>";
+    }).join("");
+    if (!good.length) throw new Error("the saves found are too short to be Dark Cloud saves");
+    zipBytes = makeZip(good);
+    $("msg").textContent = good.length + " save" + (good.length > 1 ? "s" : "") + " ready. Saves from another region will not load.";
+  } catch (err) {
+    $("msg").className = "msg bad";
+    $("msg").textContent = "Could not read it: " + err.message + ".";
+  }
+  refresh();
+}
+
+$("file").addEventListener("change", e => { if (e.target.files[0]) take(e.target.files[0]); });
+const drop = $("drop");
+["dragenter", "dragover"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(t => drop.addEventListener(t, () => drop.classList.remove("over")));
+drop.addEventListener("drop", e => { e.preventDefault(); if (e.dataTransfer.files[0]) take(e.dataTransfer.files[0]); });
+$("save").addEventListener("click", () => {
+  if (!zipBytes) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(zipBytes);
+  a.download = "chronicle-saves.zip";
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+});
+}
+</script>
+</body>
