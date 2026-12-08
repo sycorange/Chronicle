@@ -1,3 +1,13 @@
+## This fork is a native PS Vita port of Dark Cloud
+
+**Downloads:** [Stable, v120.1 (recommended)](https://github.com/sycorange/Chronicle/releases/tag/vita-rc2) | [Beta, v173 (newer, faster, less tested)](https://github.com/sycorange/Chronicle/releases/tag/vita-beta1)
+
+You need your own copy of Dark Cloud (USA); no game data is included. The first-time setup tool (it makes your data from your own disc) and the save converter are in [release candidate 1](https://github.com/sycorange/Chronicle/releases/tag/vita-rc1). The Vita work lives on the `vita` branch.
+
+Everything below is the original Chronicle README.
+
+---
+
 <div align="center">
 
 <img src="https://i.imgur.com/pCMkgRM.png" alt="Chronicle" width="700">
